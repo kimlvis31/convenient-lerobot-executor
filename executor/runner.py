@@ -21,6 +21,7 @@ import time
 from adapters import Stage, read_json, require
 from process_lifecycle import deferred_interrupts, owned_process, stop_process
 from progress_output import NativeProgressOutput, ProgressLine
+from policy_listing import policy_names_in_prefix
 
 
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -37,8 +38,7 @@ ROLLOUT_STEPS = re.compile(
 )
 
 STAGE_LABELS = {"train": "Training", "eval": "Evaluation"}
-TOTAL_REFRESH_SECONDS = 0.5
-EPISODE_REFRESH_SECONDS = 0.1
+TOTAL_REFRESH_SECONDS = 0.1
 STATUS_SAVE_SECONDS = 2.0
 
 
@@ -88,9 +88,9 @@ def conda_command(conda, name, arguments):
             "python", "-B", helper, "run", "--", *arguments]
 
 
-def available_environments(conda, root):
+def environment_prefixes(conda, root):
     if not conda:
-        return set()
+        return {}
     try:
         result = subprocess.run([conda, "info", "--json"], cwd=root, capture_output=True,
                                 text=True, encoding="utf-8", errors="replace", timeout=15, check=True)
@@ -100,10 +100,20 @@ def available_environments(conda, root):
         if directories is None and base is not None:
             directories = [base / "envs"]
         directories = {Path(path) for path in directories or ()}
-        return {"base" if path == base else path.name for path in map(Path, info["envs"])
+        return {"base" if path == base else path.name: path for path in map(Path, info["envs"])
                 if path == base or path.parent in directories}
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        return set()
+        return {}
+
+
+def available_environments(conda, root):
+    return set(environment_prefixes(conda, root))
+
+
+def environment_policy_names(conda, names, root):
+    prefixes = environment_prefixes(conda, root)
+    return {policy for name in names if name in prefixes or Path(name).is_absolute()
+            for policy in policy_names_in_prefix(prefixes.get(name, name))}
 
 
 def environment_catalog(conda, name, root):
@@ -190,6 +200,8 @@ class Progress:
         self.batch = settings.get("eval", {}).get("batch", 1)
         self.parallel = settings.get("eval", {}).get("parallel_tasks", 1) > 1
         self.aggregate_episodes = False
+        self.work_units = 0.0
+        self.work_when = None
 
     def parse(self, line):
         if self.stage.name == "eval":
@@ -270,9 +282,23 @@ class Progress:
     def fraction(self):
         if self.total is None or self.count is None:
             return 0
-        return min(0.99, self.count / self.total)
+        return min(0.99, max(self.count, self.work_units) / self.total)
 
-    def eta(self):
+    def observe_episode_work(self, units, when):
+        if self.stage.name != "eval":
+            return
+        # Rollout work is an estimate; confirmed episode counts remain separate.
+        self.work_units = max(self.work_units, float(units), self.count or 0)
+        if self.total is not None:
+            self.work_units = min(self.work_units, self.total * 0.99)
+        self.work_when = when
+
+    def eta(self, when=None):
+        if (self.stage.name == "eval" and self.work_when is not None and self.started_at is not None
+                and self.total is not None and self.work_units > 0 and self.count < self.total):
+            elapsed = (self.work_when if when is None else when) - self.started_at
+            if elapsed > 0:
+                return max(0, self.total - self.work_units) * elapsed / self.work_units
         if self.rate is None or self.total is None or self.count >= self.total:
             return None
         return (self.total - self.count) * self.rate
@@ -286,12 +312,23 @@ class EpisodeProgress:
         self.active = {}
         self.selected = None
         self.serial = 0
+        self.display_slots = {}
+        self.batch_numbers = {}
+        self.finished_batches = 0
+
+    def retire(self, key):
+        if self.active.pop(key, None) is None:
+            return False
+        self.display_slots.pop(key, None)
+        self.batch_numbers.pop(key, None)
+        self.finished_batches += 1
+        return True
 
     def update(self, line):
         if isinstance(line, ProgressLine) and line.cleared:
-            return self.active.pop(("row", line.position), None) is not None
+            return self.retire(("row", line.position))
         if ended := ROLLOUT_ENDED.search(line):
-            return self.active.pop(("task", ended[1]), None) is not None
+            return self.retire(("task", ended[1]))
         if not (rollout := ROLLOUT_STEPS.search(line)):
             return False
         task, current, limit = rollout.groups()
@@ -310,12 +347,16 @@ class EpisodeProgress:
         previous = self.active.get(key)
         if previous and previous[2] == limit and current > 0 and current <= previous[1]:
             return False
+        if previous and (previous[2] != limit or current < previous[1]):
+            self.retire(key)
+            previous = None
+        if not previous:
+            self.serial += 1
+            self.batch_numbers[key] = self.serial
+            used = set(self.display_slots.values())
+            self.display_slots[key] = next(n for n in range(1, len(used) + 2) if n not in used)
         if isinstance(line, ProgressLine) and not task:
-            if previous and previous[2] == limit and current >= previous[1]:
-                label = previous[0]
-            else:
-                self.serial += 1
-                label = f"Batch {self.serial}"
+            label = f"Batch {self.batch_numbers[key]}"
         value = (label, current, limit)
         if previous == value:
             return False
@@ -323,12 +364,25 @@ class EpisodeProgress:
         return True
 
     def finish_unlabelled(self):
-        self.active.pop(("unlabelled", None), None)
+        self.retire(("unlabelled", None))
 
     def current(self):
         if self.selected not in self.active:
             self.selected = next(iter(self.active), None)
         return self.active.get(self.selected)
+
+    def rows(self, count):
+        rows = {self.display_slots[key]: (f"Task {self.display_slots[key]} | Batch {self.batch_numbers[key]}", n, total)
+                for key, (_, n, total) in self.active.items()}
+        return [rows.get(n, (f"Task {n} | Waiting", None, None)) for n in range(1, count + 1)]
+
+    def observed_work(self, episodes_per_task, batches_per_task):
+        if batches_per_task <= 0:
+            return 0.0
+        # Equal rollout weights handle padded final batches without inventing
+        # task identities. This is work progress, not a completed-episode count.
+        batches = self.finished_batches + sum(n / total for _, n, total in self.active.values())
+        return batches * episodes_per_task / batches_per_task
 
 
 def stage_signature(settings, stage, runtime):
@@ -411,7 +465,7 @@ def progress_display(evaluation):
                     filled = max(0, min(width, int(width * completed / total)))
                     return Text.assemble(("▄" * filled, color), ("▂" * (width - filled), "bar.back"))
 
-                def refresh(message, completion, episode):
+                def refresh(message, completion, episodes):
                     width = max(8, min(22, console.width // 6))
                     gauges = Table.grid(padding=(0, 1))
                     gauges.add_column(width=1)
@@ -423,19 +477,17 @@ def progress_display(evaluation):
                         Text(message),
                     )
                     if evaluation:
-                        if episode is None:
-                            text = "[Episode] No active batch"
-                            current, limit = 0, 1
-                        else:
-                            task, current, limit = episode
-                            text = f"[Episode] Completion: {100 * current / limit:.3f} % | {current}/{limit} Steps"
+                        rows = episodes if isinstance(episodes, list) else [episodes]
+                        for episode in rows:
+                            task, current, limit = episode if episode is not None else (None, None, None)
+                            if current is None or limit is None:
+                                text = "[Episode] Waiting for batch progress"
+                                current, limit = 0, 1
+                            else:
+                                text = f"[Episode] Completion: {100 * current / limit:.3f} % | {current}/{limit} Steps"
                             if task:
-                                text += f" | {task}" if task.startswith("Batch ") else f" | Task: {task}"
-                        gauges.add_row(
-                            Text("•"),
-                            gauge(width, current, limit, "bright_blue"),
-                            Text(text),
-                        )
+                                text += f" | {task}" if task.startswith(("Task ", "Batch ")) else f" | Task: {task}"
+                            gauges.add_row(Text("•"), gauge(width, current, limit, "bright_blue"), Text(text))
                     live.update(Padding(gauges, (0, 0, 0, 4), expand=False), refresh=True)
 
                 def note(message):
@@ -839,14 +891,16 @@ def run_job(job, run_dir):
             label = STAGE_LABELS[stage.name]
             future_eta = sum(known_future) if None not in known_future else None
             historical_time = previous.get(signatures[index], previous.get(timing_keys[index]))
-            last_print = begin - TOTAL_REFRESH_SECONDS
-            last_episode_print = begin - EPISODE_REFRESH_SECONDS
+            last_print = begin
             last_progress_save = begin - STATUS_SAVE_SECONDS
             episode_progress = EpisodeProgress(progress.parallel)
+            configured_slots = max(1, settings.get("eval", {}).get("parallel_tasks", 1))
+            task_count = max(1, (progress.total or progress.episodes) // max(1, progress.episodes))
+            episode_slots = min(configured_slots, task_count)
 
             def report(now, completed=False):
                 nonlocal eta_scope
-                eta = progress.eta()
+                eta = progress.eta(now)
                 if completed:
                     eta = 0
                 elif eta is None and historical_time is not None and historical_time > now - begin:
@@ -862,31 +916,32 @@ def run_job(job, run_dir):
                 count = progress.total if completed and progress.total is not None else progress.count
                 completion = 100 * (index + fraction) / len(stages)
                 line = status_line(completion, count, progress.total, stage.name, display_eta, progress.average())
-                episode = episode_progress.current() if not completed else None
-                show_status(line, completion, episode)
+                episodes = episode_progress.rows(episode_slots) if not completed else []
+                show_status(line, completion, episodes)
                 saved.update(units_done=count, units_total=progress.total, eta_seconds=eta,
-                             overall_eta_seconds=overall)
+                             overall_eta_seconds=overall, completion_percent=completion,
+                             estimated_units_done=max(count or 0, progress.work_units))
                 if stage.name == "eval":
                     saved["average_seconds_per_episode"] = progress.average()
 
             def update(line):
-                nonlocal last_print, last_episode_print, last_progress_save
+                nonlocal last_print, last_progress_save
                 now = time.monotonic()
-                if show_episode and episode_progress.update(line):
-                    episode = episode_progress.current()
-                    if (now - last_episode_print >= EPISODE_REFRESH_SECONDS
-                            or episode is None or episode[1] == episode[2]):
-                        last_episode_print = now
-                        report(now)
+                episode_changed = stage.name == "eval" and episode_progress.update(line)
                 previous_count, previous_total = progress.count, progress.total
-                if not progress.update(line, now) or (progress.count, progress.total) == (previous_count, previous_total):
+                progress.update(line, now)
+                count_changed = (progress.count, progress.total) != (previous_count, previous_total)
+                if count_changed:
+                    episode_progress.finish_unlabelled()
+                if episode_changed or count_changed:
+                    progress.observe_episode_work(episode_progress.observed_work(
+                        progress.episodes, stage.eval_batches), now)
+                else:
                     return
-                episode_progress.finish_unlabelled()
-                if now - last_print < TOTAL_REFRESH_SECONDS and progress.count != stage.units:
-                    if progress.rate is None or eta_scope is not None:
-                        return
-                last_print = now
-                report(now)
+                # One gate for all gauges and ETA: at most ten refreshes/second.
+                if now - last_print >= TOTAL_REFRESH_SECONDS:
+                    last_print = now
+                    report(now)
                 if now - last_progress_save >= STATUS_SAVE_SECONDS or progress.count == stage.units:
                     save_status()
                     last_progress_save = now

@@ -41,6 +41,7 @@ from runtime_setup import RuntimeSetupFailure
 from runtime_activation import ActivationError, configure_clone_inheritance, prepare_clone_source
 from training_preflight import native_training_issue
 from runner import (ANSI, StageFailure, available_environments, conda_command, conda_executable, environment_catalog,
+                    environment_policy_names,
                     execute, interrupt_on_termination, load_settings, seconds, stage_failure_reason, stage_title, styled, write_json)
 
 
@@ -748,6 +749,7 @@ class LeRobotEnvironments:
         self.preferred = preferred
         self.names = set(names)
         self.catalogs = {}
+        self.listed_policies = None
         self.simulators = {}
         self.simulator_issues = {}
         self.package_reports = {}
@@ -850,6 +852,12 @@ class LeRobotEnvironments:
     def lerobot(self):
         names = [self.preferred, *sorted(self.names - {self.preferred})]
         return {name: catalog for name in names if (catalog := self.catalog(name))}
+
+    def policy_names(self):
+        if self.listed_policies is None:
+            self.listed_policies = environment_policy_names(
+                self.conda, self.names | {self.preferred}, self.root)
+        return self.listed_policies
 
     @staticmethod
     def available(catalogs):
@@ -1141,15 +1149,15 @@ def wizard(adapters, inventory, root, conda=None, native_env="lerobot", *,
             history = QuestionHistory(display)
             try:
                 if action == "new":
-                    catalogs = environments.lerobot()
-                    policies = {model for details in catalogs.values() for model in details.get("policies", {})}
+                    policies = environments.policy_names()
 
                     def training_catalog(model):
                         preferred = mapping.get(model, native_env)
                         details = catalog_for(preferred)
                         if details.get("policies", {}).get(model):
                             return details, None
-                        for name, catalog in catalogs.items():
+                        for name in sorted(environments.names - {preferred}):
+                            catalog = catalog_for(name)
                             if catalog.get("policies", {}).get(model):
                                 return catalog, name
                         return details, None
