@@ -41,6 +41,12 @@ ROLLOUT_STEPS = re.compile(
 STAGE_LABELS = {"train": "Training", "eval": "Evaluation"}
 TOTAL_REFRESH_SECONDS = 0.1
 STATUS_SAVE_SECONDS = 2.0
+ETA_EMA_SPAN = 100
+ETA_EMA_ALPHA = 2 / (ETA_EMA_SPAN + 1)
+
+
+def smooth_seconds(previous, sample):
+    return sample if previous is None else (1 - ETA_EMA_ALPHA) * previous + ETA_EMA_ALPHA * sample
 
 
 @contextmanager
@@ -173,7 +179,7 @@ def stage_title(stage, model):
     return f"{STAGE_LABELS[stage.name]} · Model {model} · Environment {stage.environment}"
 
 
-def status_line(percent, count, total, stage, eta, average=None):
+def status_line(percent, count, total, stage, eta, average=None, step_seconds=None):
     current = count if count is not None else "N/A"
     target = total if total is not None else "N/A"
     parts = [f"[Total] Completion: {percent:.3f} %"]
@@ -183,6 +189,8 @@ def status_line(percent, count, total, stage, eta, average=None):
         parts.append(f"Seconds Per Episode: {speed}")
     else:
         parts.append(f"{current}/{target} Steps")
+        speed = f"{step_seconds:.3f} s" if step_seconds is not None else "N/A"
+        parts.append(f"Seconds Per Step: {speed}")
     return " | ".join([*parts, f"Estimated Time of Completion: {seconds(eta)}"])
 
 
@@ -203,6 +211,8 @@ class Progress:
         self.aggregate_episodes = False
         self.work_units = 0.0
         self.work_when = None
+        self.work_anchor = None
+        self.work_rate = None
         self.training_bar_seen = False
 
     def parse(self, line):
@@ -281,7 +291,7 @@ class Progress:
         previous, start = self.anchor
         if when > start:
             speed = (when - start) / (count - previous)
-            self.rate = speed if self.rate is None else 0.65 * self.rate + 0.35 * speed
+            self.rate = smooth_seconds(self.rate, speed)
         self.anchor = (count, when)
         return True
 
@@ -304,14 +314,18 @@ class Progress:
         self.work_units = max(self.work_units, float(units), self.count or 0)
         if self.total is not None:
             self.work_units = min(self.work_units, self.total * 0.99)
+        if self.work_anchor is None:
+            self.work_anchor = (0.0, self.started_at) if self.started_at is not None else (self.work_units, when)
+        previous, start = self.work_anchor
+        if self.work_units > previous and when > start:
+            self.work_rate = smooth_seconds(self.work_rate, (when - start) / (self.work_units - previous))
+            self.work_anchor = (self.work_units, when)
         self.work_when = when
 
     def eta(self, when=None):
-        if (self.stage.name == "eval" and self.work_when is not None and self.started_at is not None
-                and self.total is not None and self.work_units > 0 and self.count < self.total):
-            elapsed = (self.work_when if when is None else when) - self.started_at
-            if elapsed > 0:
-                return max(0, self.total - self.work_units) * elapsed / self.work_units
+        if (self.stage.name == "eval" and self.work_rate is not None
+                and self.total is not None and self.count < self.total):
+            return max(0, self.total - max(self.count or 0, self.work_units)) * self.work_rate
         if self.rate is None or self.total is None or self.count >= self.total:
             return None
         return (self.total - self.count) * self.rate
@@ -418,11 +432,18 @@ def evaluation_timing_key(settings, stage, runtime):
 
 
 def run_log_directories(root, legacy_log_root):
+    def modified(directory):
+        try:
+            return directory.stat().st_mtime
+        except OSError:
+            return 0
+
     directories = {path.parent.name: path.parent for path in legacy_log_root.glob("*/run.py")}
     for bucket in ("evaluation", "training"):
         for script in (root / "outputs" / bucket).glob("*/executor/run.py"):
             directories[script.parents[1].name] = script.parent
-    return [directories[name] for name in sorted(directories, reverse=True)]
+    # User-chosen names need not sort chronologically like generated timestamps.
+    return sorted(directories.values(), key=modified, reverse=True)
 
 
 def history(outputs, root=None):
@@ -929,7 +950,8 @@ def run_job(job, run_dir):
                 fraction = 1 if completed else progress.fraction()
                 count = progress.total if completed and progress.total is not None else progress.count
                 completion = 100 * (index + fraction) / len(stages)
-                line = status_line(completion, count, progress.total, stage.name, display_eta, progress.average())
+                line = status_line(completion, count, progress.total, stage.name, display_eta,
+                                   progress.average(), step_seconds=progress.rate)
                 episodes = episode_progress.rows(episode_slots) if not completed else []
                 show_status(line, completion, episodes)
                 saved.update(units_done=count, units_total=progress.total, eta_seconds=eta,
@@ -937,6 +959,8 @@ def run_job(job, run_dir):
                              estimated_units_done=max(count or 0, progress.work_units))
                 if stage.name == "eval":
                     saved["average_seconds_per_episode"] = progress.average()
+                else:
+                    saved["smoothed_seconds_per_step"] = progress.rate
 
             def update(line):
                 nonlocal last_print, last_progress_save

@@ -28,7 +28,7 @@ class TrainingProgressTests(unittest.TestCase):
                         {"train": {"batch": batch}}, started_at=0)
 
     def test_steps_below_logging_frequency_advance_for_different_batch_sizes(self):
-        for batch in (1, 48):
+        for batch in (1, 12, 48):
             with self.subTest(batch=batch):
                 progress = self.progress(batch=batch)
                 for count in range(4):
@@ -76,7 +76,7 @@ class TrainingProgressTests(unittest.TestCase):
     def test_training_command_keeps_its_existing_log_frequency_and_batch(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            for batch in (1, 48):
+            for batch in (1, 12, 48):
                 settings = {"schema": 1, "adapter": "native", "model": "smolvla",
                             "train": {"dataset": "local/example", "batch": batch, "device": "cpu",
                                       "seed": 0, "steps": 1000, "save_freq": 100}}
@@ -118,7 +118,7 @@ class TrainingProgressTests(unittest.TestCase):
                 def display(_evaluation):
                     yield lambda message, fraction, _rows: renders.append((clock[0], message, fraction)), lambda _: None, False
                 def backend(_command, _stage, _root, _log, update, *_args, **_kwargs):
-                    clock[0] = 10.001
+                    clock[0] = 10.0
                     update(bar(0, 1000 - start))
                     for n in range(1, 31):
                         clock[0] = 10 + n * 0.02
@@ -134,6 +134,9 @@ class TrainingProgressTests(unittest.TestCase):
                 self.assertGreater(len(renders), 3)
                 self.assertTrue(all(b[0] - a[0] >= 0.1 - 1e-9 for a,b in zip(renders, renders[1:])))
                 self.assertTrue(all("Estimated Time of Completion: N/A" not in r[1] for r in renders[1:]))
+                self.assertTrue(all("Seconds Per Step: 0.020 s" in r[1] for r in renders[1:]))
+                saved = json.loads((root / "status.json").read_text(encoding="utf-8"))["stages"][0]
+                self.assertAlmostEqual(saved["smoothed_seconds_per_step"], 0.02)
                 self.assertGreater(len({r[1].split("Estimated Time of Completion: ")[-1] for r in renders[1:]}), 1)
                 self.assertGreater(renders[-1][2], renders[1][2])
                 self.assertTrue(all(r[2] < 100 for r in renders))

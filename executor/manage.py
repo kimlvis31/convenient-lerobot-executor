@@ -1266,6 +1266,15 @@ def configure_job(adapters, inventory, root, policies, training_catalog, evaluat
         if override:
             cfg["eval"]["environment"] = environment
     cfg["save_outputs"] = confirm("Save Job Outputs? (Y/N)", "Y")
+    if cfg["save_outputs"]:
+        while True:
+            try:
+                name = validate_run_name(ask("Saved Job Name (blank: automatic)", optional=True))
+                if name:
+                    cfg["run_name"] = name
+                break
+            except ValueError as error:
+                retry_question(str(error))
     return cfg
 
 
@@ -1326,7 +1335,30 @@ def normalize_paths(cfg, root):
     return cfg
 
 
-def plan_job(args, cfg, conda, detected, benchmark_sessions, temporary_output_directory=None):
+def validate_run_name(value):
+    if not isinstance(value, str):
+        raise ValueError("run_name must be text; leave it blank for an automatic name.")
+    name = value.strip()
+    if (any(ord(char) < 32 or ord(char) == 127 or char in '<>:"/\\|?*' for char in name)
+            or name.endswith(".") or len(name.encode("utf-8")) > 180
+            or re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?", name, re.I)):
+        raise ValueError("Use a folder name up to 180 UTF-8 bytes, without path separators, reserved names, or invalid filename characters.")
+    return name
+
+
+def job_run_name(cfg, root, reserved):
+    name = validate_run_name(cfg.get("run_name", ""))
+    if not name:
+        name = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{cfg['model'][:50]}_{uuid4().hex[:8]}"
+    candidate, suffix = name, 2
+    while (candidate.casefold() in reserved
+           or any((root / "outputs" / bucket / candidate).exists() for bucket in ("training", "evaluation"))):
+        candidate = f"{name}_{suffix}"
+        suffix += 1
+    return candidate
+
+
+def plan_job(args, cfg, conda, detected, benchmark_sessions, temporary_output_directory=None, reserved_names=None):
     root, external = paths_for(args, cfg)
     plugins = args.plugin or cfg.get("plugins", [])
     adapters = load_adapters(plugins)
@@ -1351,7 +1383,8 @@ def plan_job(args, cfg, conda, detected, benchmark_sessions, temporary_output_di
            for value in environments.values()):
         raise ValueError("Invalid Conda environment name.")
     cfg.update(environments=environments, plugins=plugins, lerobot_root=str(root), tinyvla_root=str(external))
-    name = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{cfg['model'][:50]}_{uuid4().hex[:8]}"
+    reserved_names = set() if reserved_names is None else reserved_names
+    name = job_run_name(cfg, PROJECT_ROOT, reserved_names)
     adapter = adapters[cfg["adapter"]](cfg, name, PROJECT_ROOT, external, environments)
     outputs = PROJECT_ROOT / "outputs"
     if not save_outputs:
@@ -1400,6 +1433,7 @@ def plan_job(args, cfg, conda, detected, benchmark_sessions, temporary_output_di
     prepare_job_environments(cfg, stages, PROJECT_ROOT, conda, benchmark_sessions, preview=True)
     output = first.output or outputs / ("training" if first.name == "train" else "evaluation") / name
     run_dir = (output.parent if first.name == "train" and first.output else output) / "executor"
+    reserved_names.add(name.casefold())
     return cfg, stages, run_dir, PROJECT_ROOT
 
 
@@ -1433,10 +1467,12 @@ def plan(args, temporary_output_directory=None, sessions=None):
             return [], conda
 
     plans = []
+    reserved_names = set()
     jobs = settings_jobs(settings)
     for index, cfg in enumerate(jobs, 1):
         try:
-            plans.append(plan_job(args, cfg, conda, detected, benchmark_sessions, temporary_output_directory))
+            plans.append(plan_job(args, cfg, conda, detected, benchmark_sessions, temporary_output_directory,
+                                  reserved_names))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError) as error:
             raise ValueError(f"Invalid settings for job {index}/{len(jobs)} ({error})") from error
     return plans, conda
@@ -1461,7 +1497,7 @@ def command_preview(arguments, auto_flags=()):
 
 def job_title(index, cfg):
     title = styled(f"[Job {index}]", "1;36")
-    return f"{title} {cfg.get('label') or cfg['model']}"
+    return f"{title} {cfg.get('label') or cfg.get('run_name') or cfg['model']}"
 
 
 def hub_access_hints(model, stages):

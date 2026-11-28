@@ -118,6 +118,8 @@ Each result has an `executor/` subdirectory with its executed `run.py`, reusable
 
 Choose **N** at **Save Job Outputs?** to run in temporary storage and see the result in the terminal. Set `"save_outputs": False` for a job in a Python job queue. Temporary runs discard their outputs and logs after execution. A train-and-evaluate job keeps its checkpoint until evaluation finishes.
 
+For saved outputs, the final **Saved Job Name (blank: automatic)** prompt accepts an optional name, including spaces and Unicode. Blank input keeps the automatic name. Set `"run_name": "my experiment"` in a job dictionary for the same behavior. Existing or queued names receive `_2`, `_3`, etc. to preserve previous results; path separators and invalid filenames are rejected. Training and evaluation in one job use the same name.
+
 See the [executor guide](executor/README.md), [TinyVLA guide](externals/TinyVLA/README.md), and [agent setup guide](AGENTS.md) for more details.
 
 ## RoboMME evaluation

@@ -216,7 +216,8 @@ class ManagerTests(unittest.TestCase):
         with patch("manage.choose_policy", return_value=("native", "gaussian_actor")), \
              patch("manage.choose", return_value="eval") as menu, \
              patch("manage.eval_settings", return_value=sample_settings()["eval"]), \
-             patch("manage.confirm", return_value=True), contextlib.redirect_stdout(io.StringIO()) as screen:
+             patch("manage.confirm", return_value=True), patch("manage.ask", return_value=""), \
+             contextlib.redirect_stdout(io.StringIO()) as screen:
             result = configure_job(load_adapters([]), Inventory(), self.root, {"gaussian_actor"},
                                    lambda model: self.fail("Unsupported training must not be configured"),
                                    lambda model, tiny: ("libero", "lerobot", False))
@@ -490,7 +491,7 @@ class ManagerTests(unittest.TestCase):
                  ("4", True, False), ("5", True, True))
         for answer, resume, evaluate in cases:
             with self.subTest(answer=answer):
-                with patch("sys.stdin", io.StringIO(f"{answer}\n\n")), \
+                with patch("sys.stdin", io.StringIO(f"{answer}\n\n\n")), \
                      patch("manage.choose_policy", return_value=("native", "pi05")), \
                      patch("manage.native_train", return_value=train) as configure_training, \
                      patch("manage.eval_settings", return_value=evaluation) as configure_evaluation, \
@@ -524,7 +525,7 @@ class ManagerTests(unittest.TestCase):
     def test_tinyvla_continuation_keeps_restore_and_warm_start(self):
         adapters, inventory = load_adapters([]), Inventory()
         state, weights = {"resume": "state.pt"}, {"warm_start": "weights"}
-        cases = (("4\n1\n\n", False), ("4\nB\n5\n2\n\n", True))
+        cases = (("4\n1\n\n\n", False), ("4\nB\n5\n2\n\n\n", True))
         for answers, warm in cases:
             with self.subTest(warm=warm):
                 with patch("sys.stdin", io.StringIO(answers)), \
@@ -771,7 +772,7 @@ class ManagerTests(unittest.TestCase):
         for count, when in ((0, 0), (1, 2), (2, 3), (0, 4), (1, 6)):
             progress.update(bar.format(count), when)
         self.assertEqual(progress.count, 5)
-        self.assertAlmostEqual(progress.eta(), 1.175)
+        self.assertAlmostEqual(progress.eta(), 102 / 101)
         self.assertTrue(progress.update(bar.format(2), 7))
         self.assertEqual(progress.count, 6)
         self.assertEqual(progress.fraction(), 0.99)
@@ -806,7 +807,7 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(progress.update("step:2/8", 14))
         self.assertEqual(progress.eta(), 12)
         self.assertEqual(status_line(25, 2, 8, "train", progress.eta()),
-                         "[Total] Completion: 25.000 % | 2/8 Steps | Estimated Time of Completion: 00:00:12")
+                         "[Total] Completion: 25.000 % | 2/8 Steps | Seconds Per Step: N/A | Estimated Time of Completion: 00:00:12")
         self.assertEqual(status_line(0, 0, None, "eval", None),
                          "[Total] Completion: 0.000 % | 0/N/A Episodes | Seconds Per Episode: N/A | Estimated Time of Completion: N/A")
 
@@ -1323,7 +1324,8 @@ class ManagerTests(unittest.TestCase):
         with patch("manage.choose_policy", return_value=("native", "smolvla")), \
              patch("manage.choose", return_value="eval"), \
              patch("manage.eval_settings", return_value={"env": "libero"}) as settings, \
-             patch("manage.confirm", return_value=True), contextlib.redirect_stdout(io.StringIO()):
+             patch("manage.confirm", return_value=True), patch("manage.ask", return_value=""), \
+             contextlib.redirect_stdout(io.StringIO()):
             configure_job(load_adapters([]), Inventory(), self.root, {"smolvla"},
                           lambda _: self.fail("Evaluation must not configure training"),
                           lambda *_: ("libero", "selected-runtime", False),
