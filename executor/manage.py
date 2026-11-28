@@ -643,14 +643,9 @@ def eval_settings(model, tiny, train, inventory, env_type, catalog=None):
         cfg["episode_length"] = number("Episode Length (maximum control steps, 0 uses benchmark default)", 0, 0)
     if env_type == "robomme" and not tiny:
         cfg["robomme_runtime"] = choose("RoboMME Runtime", [
-            ("auto", "Use a compatible combined environment, otherwise separate the simulator"),
-            ("split", "Use a separate simulator environment"),
+            ("auto", "Use an existing compatible native LeRobot environment"),
             ("shared", "Require a combined policy and simulator environment"),
         ])
-        if cfg["robomme_runtime"] == "split":
-            simulator = ask("Simulator Conda Name or Prefix (blank for automatic selection)", optional=True)
-            if simulator:
-                cfg["simulator_environment"] = simulator
     if env_type in LIBERO_BENCHMARKS:
         cfg.update(control="relative" if tiny else ask("Control Mode", "absolute" if model == "xvla" else "relative"),
                    size=256 if tiny else number("Camera Image Width and Height", 448 if model == "evo1" else 256))
