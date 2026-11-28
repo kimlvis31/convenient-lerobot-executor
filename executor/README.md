@@ -1,5 +1,7 @@
 # LeRobot Executor
 
+[Native interface restoration and verification](../tests/reports/native-interface-2026-11-29.md)
+
 The interface forwards native arguments and manages jobs, logs and owned process cleanup. Batch inference, task scheduling, simulator processes, policy state, loading and video storage belong to LeRobot. It does not patch LeRobot functions or inject an unrequested environment mode. Older reports describe their dated implementations; the native-interface restoration report supersedes the withdrawn shared-process optimization.
 
 On startup, the executor lists local training datasets, model weights, checkpoints with training state, results, and saved job settings. Choose training, evaluation, training followed by evaluation, or checkpoint resume. You can also reuse a previous job's settings.
