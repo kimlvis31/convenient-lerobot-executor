@@ -5,6 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from types import SimpleNamespace
 import sys
+from threading import Barrier, Lock
+import time
 import unittest
 from unittest.mock import patch
 
@@ -223,6 +225,75 @@ class EvaluationEfficiencyTests(unittest.TestCase):
             evaluator.make_env("custom")
             evaluator.rollout(env)
         self.assertEqual(env.calls["task_description"], 3)
+
+    def test_shared_resets_are_serialized_including_autoreset_while_steps_overlap(self):
+        state = SimpleNamespace(active=0, peak=0, lock=Lock(), steps=Barrier(2))
+
+        class Child:
+            def __init__(self):
+                self.seeds = []
+
+            def reset(self, *, seed):
+                with state.lock:
+                    state.active += 1
+                    state.peak = max(state.peak, state.active)
+                try:
+                    time.sleep(.015)
+                    self.seeds.append(seed)
+                finally:
+                    with state.lock:
+                        state.active -= 1
+
+            def render(self):
+                return None
+
+        class Vector(FakeVector):
+            def __init__(self):
+                super().__init__()
+                self.envs = [Child()]
+
+            def reset(self, *, seed):
+                self.envs[0].reset(seed=seed[0])
+                return {}, {}
+
+            def step(self, actions):
+                state.steps.wait(timeout=3)  # A whole-rollout/step lock would deadlock.
+                self.envs[0].reset(seed=7)  # Native NEXT_STEP bypasses vector.reset.
+                return {}, 0, False, False, {}
+
+        envs = [Vector(), Vector()]
+        originals = [env.envs[0].reset for env in envs]
+
+        def rollout(env):
+            env.reset(seed=[3])
+            env.step(None)
+
+        evaluator = SimpleNamespace(make_env=lambda cfg: {"suite":dict(enumerate(envs))}, rollout=rollout)
+        with patch("evaluation_efficiency.standard_libero_camera", return_value=(True, None)), \
+             standard_libero_rollouts(evaluator):
+            evaluator.make_env("native")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(evaluator.rollout, envs))
+        self.assertEqual(state.peak, 1)
+        self.assertEqual(state.active, 0)
+        self.assertEqual([env.envs[0].seeds for env in envs], [[3, 7], [3, 7]])
+        self.assertEqual([env.envs[0].reset for env in envs], originals)
+        self.assertTrue(all("reset" not in vars(env.envs[0]) for env in envs))
+
+    def test_failed_child_reset_releases_guard_and_restores_methods(self):
+        child = SimpleNamespace(render=lambda: None)
+        def fail():
+            raise ValueError("reset failed")
+        child.reset = fail
+        env = FakeVector()
+        env.envs = [child]
+        lock = Lock()
+        with self.assertRaisesRegex(ValueError, "reset failed"):
+            with existing_observations(env, None, reset_lock=lock):
+                child.reset()
+        self.assertIs(child.reset, fail)
+        self.assertTrue(lock.acquire(blocking=False))
+        lock.release()
 
 
 if __name__ == "__main__":

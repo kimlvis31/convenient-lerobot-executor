@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 from functools import wraps
 from inspect import getsource, signature
 from textwrap import dedent
+from threading import RLock
 from unittest.mock import patch
 
 
@@ -77,7 +78,7 @@ def standard_libero_camera(config):
 
 
 @contextmanager
-def existing_observations(env, camera_key):
+def existing_observations(env, camera_key, reset_lock=None):
     """Reuse only immutable strings and exact uint8 render pixels within a rollout.
 
     A genuine reset clears both caches. Other methods and calls with arguments
@@ -140,6 +141,17 @@ def existing_observations(env, camera_key):
         hooks.enter_context(patch.object(env, "step", step))
         # SyncVectorEnv's native render callback calls its sub-envs directly.
         for index, child in enumerate(getattr(env, "envs", ())):
+            child_reset = getattr(child, "reset", None)
+            if reset_lock is not None and callable(child_reset):
+                @wraps(child_reset)
+                def reset_child(*args, _original=child_reset, **kwargs):
+                    # Native LIBERO hard resets seed/use process-global NumPy
+                    # state. Protect initialization and NEXT_STEP autoresets
+                    # across task threads; physical stepping stays concurrent.
+                    with reset_lock:
+                        return _original(*args, **kwargs)
+
+                hooks.enter_context(patch.object(child, "reset", reset_child))
             original = child.render
 
             def render(*args, _index=index, _original=original, **kwargs):
@@ -166,6 +178,7 @@ def standard_libero_rollouts(evaluator):
         yield
         return
     eligible = {}
+    reset_lock = RLock()
 
     @wraps(original_factory)
     def make_env(*args, **kwargs):
@@ -185,7 +198,7 @@ def standard_libero_rollouts(evaluator):
         env = bound.arguments.get("env")
         if id(env) not in eligible:
             return original_rollout(*args, **kwargs)
-        with existing_observations(env, eligible[id(env)]):
+        with existing_observations(env, eligible[id(env)], reset_lock=reset_lock):
             return original_rollout(*args, **kwargs)
 
     with patch.object(evaluator, "make_env", make_env), patch.object(evaluator, "rollout", rollout):
