@@ -895,7 +895,8 @@ def run_job(job, run_dir):
             last_progress_save = begin - STATUS_SAVE_SECONDS
             episode_progress = EpisodeProgress(progress.parallel)
             configured_slots = max(1, settings.get("eval", {}).get("parallel_tasks", 1))
-            task_count = max(1, (progress.total or progress.episodes) // max(1, progress.episodes))
+            task_count = (max(1, progress.total // progress.episodes)
+                          if progress.total and progress.episodes else configured_slots)
             episode_slots = min(configured_slots, task_count)
 
             def report(now, completed=False):
