@@ -61,6 +61,32 @@ not a successful speed comparison or evidence of memory savings. All owned
 processes were cleaned up after both failures. This condition remains failed;
 the interface does not lower the batch or disable parallelism to make it pass.
 
+### Exact saved forty-task configuration
+
+The production saved job `20261128T132557Z_smolvla_2d3bf641` was also read
+without executing or editing its settings file: four LIBERO suites, all forty
+tasks, five episodes per task, batch five, four parallel tasks, and the native
+default episode lengths (`episode_length=0` in the interface, no native length
+override). Both paths used that configuration unchanged apart from output paths.
+
+Neither run completed within the audit's memory safety budget. The passive
+validation controller interrupted only the owned job when system available
+memory fell below 12 GiB; this limit is not implemented in the product.
+Observed existing simulator-worker counts reached 30 for direct native and 35
+for the interface, including workers still alive outside their active task's
+execution. Sampled proportional process-tree memory reached 46,460,749 and
+48,302,599 KiB. Minimum observed system available memory was 12,542,800 and
+3,957,040 KiB respectively. These are incomplete, safety-interrupted runs;
+their elapsed times are not a successful throughput comparison. No owned
+process survived either interruption.
+
+An initial direct-only attempt also hit the same safety floor. Its controller
+did not retain peak samples, so it is excluded from quantitative comparisons.
+The subsequent paired audit retained the safety-stop reason and samples.
+The full saved workload's high memory use remains unresolved and is reproduced
+by direct native execution; it is not hidden by switching environment modes or
+patching native task/resource management in the interface.
+
 ### Separate four tasks × batch three comparison
 
 This is a separate reference condition, not a replacement pass for four-by-five.
