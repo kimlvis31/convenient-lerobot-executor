@@ -41,7 +41,7 @@ ROLLOUT_STEPS = re.compile(
 STAGE_LABELS = {"train": "Training", "eval": "Evaluation"}
 TOTAL_REFRESH_SECONDS = 0.1
 STATUS_SAVE_SECONDS = 2.0
-ETA_EMA_SPAN = 50
+ETA_EMA_SPAN = 20
 ETA_EMA_ALPHA = 2 / (ETA_EMA_SPAN + 1)
 
 
