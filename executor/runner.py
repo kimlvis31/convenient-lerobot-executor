@@ -20,6 +20,7 @@ import time
 
 from adapters import Stage, read_json, require
 from process_lifecycle import deferred_interrupts, owned_process, stop_process
+from progress_output import NativeProgressOutput, ProgressLine
 
 
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -188,12 +189,22 @@ class Progress:
         self.episodes = settings.get("eval", {}).get("episodes", 0)
         self.batch = settings.get("eval", {}).get("batch", 1)
         self.parallel = settings.get("eval", {}).get("parallel_tasks", 1) > 1
+        self.aggregate_episodes = False
 
     def parse(self, line):
         if self.stage.name == "eval":
             if self.parallel:
                 match = PARALLEL_EPISODES.fullmatch(line)
-                return int(match[1]) if match else None
+                if match:
+                    self.aggregate_episodes = True
+                    return int(match[1])
+                # Native tqdm closes each task's batch loop with one retained
+                # snapshot. Intermediate/final redraws are not extra episodes.
+                if not self.aggregate_episodes and isinstance(line, ProgressLine) and line.closed:
+                    match = EVAL_BATCH.search(line)
+                    if match and int(match[1]) == int(match[2]) == self.stage.eval_batches:
+                        return (self.count or 0) + self.episodes
+                return None
             match = EVAL_BATCH.search(line)
             if not match:
                 return None
@@ -265,6 +276,59 @@ class Progress:
         if self.rate is None or self.total is None or self.count >= self.total:
             return None
         return (self.total - self.count) * self.rate
+
+
+class EpisodeProgress:
+    """Keep one observed rollout selected until it ends, rather than switching tasks."""
+
+    def __init__(self, parallel=False):
+        self.parallel = parallel
+        self.active = {}
+        self.selected = None
+        self.serial = 0
+
+    def update(self, line):
+        if isinstance(line, ProgressLine) and line.cleared:
+            return self.active.pop(("row", line.position), None) is not None
+        if ended := ROLLOUT_ENDED.search(line):
+            return self.active.pop(("task", ended[1]), None) is not None
+        if not (rollout := ROLLOUT_STEPS.search(line)):
+            return False
+        task, current, limit = rollout.groups()
+        current, limit = int(current), int(limit)
+        if limit <= 0 or current > limit:
+            return False
+        if task:
+            key, label = ("task", task), task
+        elif isinstance(line, ProgressLine):
+            key, label = ("row", line.position), None
+        elif not self.parallel:
+            key, label = ("unlabelled", None), None
+        else:
+            # Plain interleaved lines cannot identify which task advanced.
+            return False
+        previous = self.active.get(key)
+        if previous and previous[2] == limit and current > 0 and current <= previous[1]:
+            return False
+        if isinstance(line, ProgressLine) and not task:
+            if previous and previous[2] == limit and current >= previous[1]:
+                label = previous[0]
+            else:
+                self.serial += 1
+                label = f"Batch {self.serial}"
+        value = (label, current, limit)
+        if previous == value:
+            return False
+        self.active[key] = value
+        return True
+
+    def finish_unlabelled(self):
+        self.active.pop(("unlabelled", None), None)
+
+    def current(self):
+        if self.selected not in self.active:
+            self.selected = next(iter(self.active), None)
+        return self.active.get(self.selected)
 
 
 def stage_signature(settings, stage, runtime):
@@ -366,7 +430,7 @@ def progress_display(evaluation):
                             task, current, limit = episode
                             text = f"[Episode] Completion: {100 * current / limit:.3f} % | {current}/{limit} Steps"
                             if task:
-                                text += f" | Task: {task}"
+                                text += f" | {task}" if task.startswith("Batch ") else f" | Task: {task}"
                         gauges.add_row(
                             Text("•"),
                             gauge(width, current, limit, "bright_blue"),
@@ -614,11 +678,15 @@ def prepare_stage_checkpoint(command, stage, root, env, logfile, log, native):
 
 def run_stage(command, stage, root, logfile, update, write_message=None, *, native=None):
     env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1", **stage.env}
-    with logfile.open("x", encoding="utf-8") as log, \
+    with logfile.open("x", encoding="utf-8", newline="") as log, \
          prepare_stage_checkpoint(command, stage, root, env, logfile, log, native) as command:
         with owned_process(command, cwd=root, env=env, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as process:
             try:
+                # Retain carriage returns and cursor moves for the output reader;
+                # they distinguish concurrent native tqdm rows and final snapshots.
+                process.stdout.reconfigure(newline="")
+                observed = NativeProgressOutput()
                 for line in process.stdout:
                     log.write(line)
                     log.flush()
@@ -628,7 +696,12 @@ def run_stage(command, stage, root, logfile, update, write_message=None, *, nati
                         or EVAL_BATCH.search(clean) or PARALLEL_EPISODES.fullmatch(clean)
                     ):
                         write_message(clean)
-                    update(clean)
+                    for event in observed.feed(line):
+                        update(event)
+                    if not (observed.started and clean.startswith(("Running rollout", "Stepping through eval batches"))):
+                        update(clean)
+                for event in observed.finish():
+                    update(event)
                 code = process.wait()
             finally:
                 # Terminate before closing the pipe: workers may still write
@@ -769,7 +842,7 @@ def run_job(job, run_dir):
             last_print = begin - TOTAL_REFRESH_SECONDS
             last_episode_print = begin - EPISODE_REFRESH_SECONDS
             last_progress_save = begin - STATUS_SAVE_SECONDS
-            active_episodes = {}
+            episode_progress = EpisodeProgress(progress.parallel)
 
             def report(now, completed=False):
                 nonlocal eta_scope
@@ -789,12 +862,7 @@ def run_job(job, run_dir):
                 count = progress.total if completed and progress.total is not None else progress.count
                 completion = 100 * (index + fraction) / len(stages)
                 line = status_line(completion, count, progress.total, stage.name, display_eta, progress.average())
-                episode = None
-                if active_episodes and not completed:
-                    task, (current, limit) = min(
-                        active_episodes.items(), key=lambda item: item[1][0] / item[1][1]
-                    )
-                    episode = (task, current, limit)
+                episode = episode_progress.current() if not completed else None
                 show_status(line, completion, episode)
                 saved.update(units_done=count, units_total=progress.total, eta_seconds=eta,
                              overall_eta_seconds=overall)
@@ -804,22 +872,16 @@ def run_job(job, run_dir):
             def update(line):
                 nonlocal last_print, last_episode_print, last_progress_save
                 now = time.monotonic()
-                if show_episode and (rollout := ROLLOUT_STEPS.search(line)):
-                    task, current, limit = rollout.groups()
-                    current, limit = int(current), int(limit)
-                    sample = (current, limit)
-                    if limit > 0 and current <= limit and active_episodes.get(task) != sample:
-                        active_episodes[task] = sample
-                        if now - last_episode_print >= EPISODE_REFRESH_SECONDS or current == limit:
-                            last_episode_print = now
-                            report(now)
-                if show_episode and (ended := ROLLOUT_ENDED.search(line)):
-                    if active_episodes.pop(ended[1], None) is not None:
+                if show_episode and episode_progress.update(line):
+                    episode = episode_progress.current()
+                    if (now - last_episode_print >= EPISODE_REFRESH_SECONDS
+                            or episode is None or episode[1] == episode[2]):
+                        last_episode_print = now
                         report(now)
                 previous_count, previous_total = progress.count, progress.total
                 if not progress.update(line, now) or (progress.count, progress.total) == (previous_count, previous_total):
                     return
-                active_episodes.pop(None, None)
+                episode_progress.finish_unlabelled()
                 if now - last_print < TOTAL_REFRESH_SECONDS and progress.count != stage.units:
                     if progress.rate is None or eta_scope is not None:
                         return
