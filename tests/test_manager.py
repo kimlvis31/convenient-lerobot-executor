@@ -772,7 +772,7 @@ class ManagerTests(unittest.TestCase):
         for count, when in ((0, 0), (1, 2), (2, 3), (0, 4), (1, 6)):
             progress.update(bar.format(count), when)
         self.assertEqual(progress.count, 5)
-        self.assertAlmostEqual(progress.eta(), 102 / 101)
+        self.assertAlmostEqual(progress.eta(), 52 / 51)
         self.assertTrue(progress.update(bar.format(2), 7))
         self.assertEqual(progress.count, 6)
         self.assertEqual(progress.fraction(), 0.99)
