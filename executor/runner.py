@@ -41,12 +41,14 @@ ROLLOUT_STEPS = re.compile(
 STAGE_LABELS = {"train": "Training", "eval": "Evaluation"}
 TOTAL_REFRESH_SECONDS = 0.1
 STATUS_SAVE_SECONDS = 2.0
-ETA_EMA_SPAN = 20
+ETA_EMA_SPAN = 100
 ETA_EMA_ALPHA = 2 / (ETA_EMA_SPAN + 1)
+STEP_EMA_SPAN = 10
+STEP_EMA_ALPHA = 2 / (STEP_EMA_SPAN + 1)
 
 
-def smooth_seconds(previous, sample):
-    return sample if previous is None else (1 - ETA_EMA_ALPHA) * previous + ETA_EMA_ALPHA * sample
+def smooth_seconds(previous, sample, alpha=ETA_EMA_ALPHA):
+    return sample if previous is None else (1 - alpha) * previous + alpha * sample
 
 
 @contextmanager
@@ -203,6 +205,7 @@ class Progress:
         self.baseline = None
         self.started_at = started_at
         self.rate = None
+        self.step_rate = None
         self.group = 0
         self.last_batch = None
         self.episodes = settings.get("eval", {}).get("episodes", 0)
@@ -280,6 +283,8 @@ class Progress:
             if self.started_at is not None and self.count is not None and count > self.count and when > self.started_at:
                 self.baseline = (self.count, self.started_at)
                 self.rate = (when - self.started_at) / (count - self.count)
+                if self.stage.name == "train":
+                    self.step_rate = self.rate
             else:
                 self.baseline = (count, when)
             self.count = count
@@ -292,6 +297,8 @@ class Progress:
         if when > start:
             speed = (when - start) / (count - previous)
             self.rate = smooth_seconds(self.rate, speed)
+            if self.stage.name == "train":
+                self.step_rate = smooth_seconds(self.step_rate, speed, STEP_EMA_ALPHA)
         self.anchor = (count, when)
         return True
 
@@ -951,7 +958,7 @@ def run_job(job, run_dir):
                 count = progress.total if completed and progress.total is not None else progress.count
                 completion = 100 * (index + fraction) / len(stages)
                 line = status_line(completion, count, progress.total, stage.name, display_eta,
-                                   progress.average(), step_seconds=progress.rate)
+                                   progress.average(), step_seconds=progress.step_rate)
                 episodes = episode_progress.rows(episode_slots) if not completed else []
                 show_status(line, completion, episodes)
                 saved.update(units_done=count, units_total=progress.total, eta_seconds=eta,
@@ -960,7 +967,7 @@ def run_job(job, run_dir):
                 if stage.name == "eval":
                     saved["average_seconds_per_episode"] = progress.average()
                 else:
-                    saved["smoothed_seconds_per_step"] = progress.rate
+                    saved["smoothed_seconds_per_step"] = progress.step_rate
 
             def update(line):
                 nonlocal last_print, last_progress_save
