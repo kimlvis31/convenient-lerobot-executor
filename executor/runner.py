@@ -28,6 +28,7 @@ ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 NATIVE_STEP = re.compile(r"\bstep:\s*(\d+(?:\.\d+)?)([KMB]?)\b(?![/\d.])", re.I)
 TINY_STEP = re.compile(r"\bstep:(\d+)/(\d+)\b")
 CHECKPOINT_STEP = re.compile(r"\bCheckpoint policy after step (\d+)\b")
+TRAINING_STEPS = re.compile(r"^Training:\s*\d+%\|[^|]*\|\s*(\d+)\s*/\s*(\d+)(?=\s|$)")
 PARALLEL_EPISODES = re.compile(r"^\[Eval progress\] Episodes completed: (\d+)$")
 EVAL_TOTAL_EPISODES = re.compile(r"^\[Eval progress\] Total episodes: (\d+)$")
 ROLLOUT_ENDED = re.compile(r"\[Eval progress\] Rollout ended: (\S+)$")
@@ -202,6 +203,7 @@ class Progress:
         self.aggregate_episodes = False
         self.work_units = 0.0
         self.work_when = None
+        self.training_bar_seen = False
 
     def parse(self, line):
         if self.stage.name == "eval":
@@ -229,12 +231,23 @@ class Progress:
                 return None
             self.last_batch = count
             return self.group * self.episodes + min(self.episodes, count * self.batch)
+        if m := TRAINING_STEPS.search(line):
+            current, total = map(int, m.groups())
+            start = self.stage.start or 0
+            if self.total is None or not 0 <= current <= total:
+                return None
+            if total == self.total - start:
+                current += start
+            elif total != self.total or current < start:
+                return None
+            self.training_bar_seen = True
+            return current
         if m := TINY_STEP.search(line):
             current, total = map(int, m.groups())
             return current if total == self.total else None
         if m := CHECKPOINT_STEP.search(line):
             return int(m[1])
-        if m := NATIVE_STEP.search(line):
+        if not self.training_bar_seen and (m := NATIVE_STEP.search(line)):
             # Abbreviated native counts are estimates and may repeat at high step counts.
             scale = {"": 1, "K": 1000, "M": 1000000, "B": 1000000000}[m[2].upper()]
             return int(float(m[1]) * scale)
@@ -744,7 +757,7 @@ def run_stage(command, stage, root, logfile, update, write_message=None, *, nati
                     log.flush()
                     clean = ANSI.sub("", line).strip()
                     if write_message and clean and not (
-                        ROLLOUT_STEPS.search(clean) or ROLLOUT_ENDED.search(clean)
+                        TRAINING_STEPS.search(clean) or ROLLOUT_STEPS.search(clean) or ROLLOUT_ENDED.search(clean)
                         or EVAL_BATCH.search(clean) or PARALLEL_EPISODES.fullmatch(clean)
                     ):
                         write_message(clean)
