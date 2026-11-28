@@ -31,42 +31,13 @@ class SplitRoboMMETests(unittest.TestCase):
         self.assertEqual(self.stage.arguments[0], "lerobot-eval")
         self.assertFalse(self.stage.env)
 
-    def test_preview_never_starts_or_provisions_a_simulator(self):
-        with patch.object(self.session, "lerobot", side_effect=AssertionError("unexpected probe")), \
-             patch.object(self.session, "simulator", side_effect=AssertionError("unexpected probe")):
-            policy, note = self.select({}, preview=True)
-        self.assertEqual(policy, "policy")
-        self.assertIn("at launch", " ".join(note))
-        self.assertNotIn(SIMULATOR_ENV, self.stage.env)
 
-    def test_explicit_existing_environment_and_missing_selection(self):
-        worker = {"python": "/sim/bin/python", "env": {"PYTHONPATH": ""}}
-        with patch.object(self.session, "simulator", return_value=worker) as inspect:
-            policy, note = self.select({"simulator_environment": "sim"})
-        inspect.assert_called_once_with("sim")
-        self.assertEqual(policy, "policy")
-        self.assertIn(worker["python"], " ".join(note))
-        self.assertEqual(json.loads(self.stage.env[SIMULATOR_ENV]), worker)
-        self.assertEqual(Path(self.stage.arguments[2]).name, "evaluation_cameras.py")
-        with patch.object(self.session, "simulator", return_value=None):
-            with self.assertRaisesRegex(RuntimeError, "requested|Cannot use RoboMME simulator"):
-                self.select({"simulator_environment": "absent"})
 
-    def test_automatic_provisioning_needs_a_selected_policy(self):
-        with patch.object(self.session, "simulator", return_value=None), \
-             patch("manage.subprocess.run", return_value=SimpleNamespace(stdout='{"numpy":"1.26.4"}')), \
-             patch.dict(sys.modules, {"robomme_setup": SimpleNamespace(prepare_simulator=lambda conda: ("/new/python", {}))}):
-            _, note = self.select({})
-        self.assertIn("/new/python", " ".join(note))
-        self.assertIn("numpy 1.26.4", " ".join(note))
-        self.assertEqual(json.loads(self.stage.env[SIMULATOR_ENV])["python"], "/new/python")
-        with self.assertRaisesRegex(RuntimeError, "combined environment"):
-            self.select({"robomme_runtime": "shared"})
 
     def test_missing_policy_integration_fails_before_provisioning(self):
         self.session.catalogs["policy"]["split_robomme"] = False
         with patch.object(self.session, "simulator", side_effect=AssertionError("unexpected probe")):
-            with self.assertRaisesRegex(RuntimeError, "Gym adapter"):
+            with self.assertRaisesRegex(RuntimeError, "native LeRobot"):
                 self.select({})
 
     def test_builder_scoped_to_constructor_and_reset_seed_forwarded(self):
@@ -114,3 +85,10 @@ class SplitRoboMMETests(unittest.TestCase):
             np.testing.assert_array_equal(arrays[key], images[key][-1])
         self.assertEqual(receive(writer)[0]["outcome"], [1.0, False, True])
         self.assertTrue(episode.closed)
+
+    def test_removed_split_bridge_fails_before_any_simulator_probe(self):
+        with patch.object(self.session, "simulator", side_effect=AssertionError("No simulator probe")):
+            with self.assertRaisesRegex(RuntimeError, "native LeRobot"):
+                self.select({"robomme_runtime":"split"})
+        self.assertEqual(self.stage.arguments[0], "lerobot-eval")
+        self.assertFalse(self.stage.env)

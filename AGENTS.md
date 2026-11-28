@@ -1,5 +1,7 @@
 # Agent setup guide for convLexecutor
 
+- convLexecutor is an interface to the installed LeRobot CLI. Forward displayed user options; do not monkeypatch LeRobot functions, replace its scheduling/model/loading/video behavior, inject unrequested execution defaults, or silently rewrite saved commands/checkpoints. Report native engine failures separately. Keep process ownership, interruption cleanup and logging in the interface. Validate native equivalence against a direct LeRobot invocation before publishing.
+
 - The canonical development checkout is on the user's external drive. Edit, commit, and publish product code there. Do not edit product code in `kbeeshome`, including server-side temporary development copies. Server validation and deployment must receive code from GitHub; use a validation branch before updating `main` when needed. Preserve the server's original LeRobot installation and user assets.
 - Use this checkout as the working directory. It contains the executor, scripts, datasets, external adapters, and outputs. Reuse LeRobot from an installed Conda environment. Confirm the actual folders before modifying an existing installation.
 - Read the English `README.md` or `README.ko.md` for the setup sequence. The verified native version is LeRobot 0.6.2, revision `145cc7ea53e5864bd5efec4e9bb70ee799e47bd8`, with LIBERO. Read the model-environment requirements in the README and check for bfloat16 support before preparing examples.

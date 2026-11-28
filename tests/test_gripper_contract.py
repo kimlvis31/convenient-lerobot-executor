@@ -10,7 +10,6 @@ import unittest
 from unittest.mock import patch
 
 from training_preflight import molmo_feature_defaults, native_training_preflight
-from native_runtime import dataset_preflight, training_dataset_contract
 
 
 class GripperContractTests(unittest.TestCase):
@@ -75,63 +74,7 @@ class GripperContractTests(unittest.TestCase):
             self.assertEqual(native_training_preflight(config, policy_config={'type': 'molmoact2',
                                                                              'normalize_gripper': True}), {})
 
-    def test_native_metadata_setter_cannot_erase_required_or_explicit_names(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / 'meta').mkdir()
-            (root / 'meta/info.json').write_text(json.dumps(self.dataset))
-            metadata = SimpleNamespace(root=root, repo_id='lerobot/libero', features=self.dataset['features'])
-            def native_factory(cfg, ds_meta=None):
-                cfg.dataset_feature_names = {'action': ['actions'], 'observation.state': ['state']}
-                return SimpleNamespace(config=cfg)
-            trainer = SimpleNamespace(make_policy=native_factory)
-            modules = {'lerobot.scripts': SimpleNamespace(lerobot_train=trainer),
-                       'draccus': SimpleNamespace(encode=lambda cfg: {'type': cfg.type,
-                            'normalize_gripper': False, 'dataset_feature_names': cfg.dataset_feature_names})}
-            for arguments in ([], ['--resume=true'], ['--policy.dataset_feature_names={"action":["explicit"]}']):
-                saved_names = {'action': ['explicit'] * 7, 'observation.state': ['saved'] * 8}
-                policy = SimpleNamespace(type='molmoact2', pretrained_path=None,
-                                         dataset_feature_names=deepcopy(saved_names))
-                with self.subTest(arguments=arguments), patch.dict(sys.modules, modules), \
-                     patch.object(sys, 'argv', ['lerobot-train', *arguments]), training_dataset_contract():
-                    result = trainer.make_policy(policy, ds_meta=metadata)
-                if arguments:
-                    self.assertEqual(result.config.dataset_feature_names, saved_names)
-                else:
-                    self.assertEqual(result.config.dataset_feature_names['action'][-1], 'gripper')
-                    self.assertEqual(result.config.dataset_feature_names['observation.state'][-2:],
-                                     ['gripper_left', 'gripper_right'])
 
-    def test_cold_camera_mapping_applies_before_dataset_timestamp_resolution(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / 'meta').mkdir()
-            data = deepcopy(self.dataset)
-            for camera in ('image', 'image2'):
-                data['features']['observation.images.' + camera] = {
-                    'dtype': 'video', 'shape': [256, 256, 3], 'names': ['height', 'width', 'channels']}
-            (root / 'meta/info.json').write_text(json.dumps(data))
-            policy = SimpleNamespace(type='molmoact2', pretrained_path='public/repository')
-            cfg = SimpleNamespace(policy=policy, resume=False, rename_map={},
-                                  dataset=SimpleNamespace(repo_id='lerobot/libero'))
-            metadata = SimpleNamespace(root=root, repo_id=cfg.dataset.repo_id)
-            original_loader = lambda *args, **kwargs: metadata
-            factory = SimpleNamespace(load_dataset_metadata=original_loader)
-            def prepare(config):
-                factory.load_dataset_metadata(config.dataset.repo_id)
-                self.assertEqual(config.rename_map, {'observation.images.image2': 'observation.images.wrist_image'})
-                self.assertEqual(config.policy.dataset_feature_names['action'][-1], 'gripper')
-                return 'dataset', 'eval-dataset'
-            trainer = SimpleNamespace(make_train_eval_datasets=prepare)
-            encoded = {'type': 'molmoact2', 'input_features': {
-                'observation.images.' + camera: {'type': 'VISUAL', 'shape': [3, 256, 256]}
-                for camera in ('image', 'wrist_image')}}
-            modules = {'lerobot.datasets': SimpleNamespace(factory=factory),
-                       'draccus': SimpleNamespace(encode=lambda policy: encoded)}
-            with patch.dict(sys.modules, modules), patch.object(sys, 'argv', ['lerobot-train']), dataset_preflight(trainer):
-                self.assertEqual(trainer.make_train_eval_datasets(cfg), ('dataset', 'eval-dataset'))
-            self.assertIs(factory.load_dataset_metadata, original_loader)
-            self.assertIs(trainer.make_train_eval_datasets, prepare)
 
 
 if __name__ == '__main__':

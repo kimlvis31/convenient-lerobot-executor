@@ -222,31 +222,7 @@ class SourceManagerTests(unittest.TestCase):
                                  worker.ROOT_ENV: "/build/sources/robotwin"}, "recipe": "robotwin-tested",
                          "notes": ["Verified one physics step."]}
 
-    def test_preview_has_no_installation_or_source_probe(self):
-        with patch.object(self.session, "prepare", return_value="policy"), \
-             patch("manage.subprocess.run", side_effect=AssertionError("Preview started a process")):
-            target, notes = self.session.prepare_source(self.stage, "policy", {"env": "robotwin"},
-                                                        model="smolvla", peft=False, preview=True)
-        self.assertEqual(target, "policy")
-        self.assertIn("at launch", " ".join(notes))
-        self.assertFalse(self.stage.env)
 
-    def test_split_prepare_keeps_policy_and_records_exact_source(self):
-        setup = unittest.mock.Mock(return_value=self.prepared)
-        with patch.object(self.session, "lerobot", return_value=self.session.catalogs), \
-             patch.object(self.session, "prepare", return_value="policy"), \
-             patch("manage.subprocess.run", return_value=self.report), \
-             patch.object(worker, "validate_source"), \
-             patch.dict(sys.modules, {"runtime_setup": SimpleNamespace(prepare_runtime=setup)}):
-            target, notes = self.session.prepare_source(self.stage, "policy", {"env": "robotwin"},
-                                                        model="smolvla", peft=False, preview=False)
-        self.assertEqual(target, "policy")
-        config = json.loads(self.stage.env[worker.SIMULATOR_ENV])
-        self.assertEqual(config["source"], self.origin["source"])
-        self.assertEqual(config["env"][worker.ROOT_ENV], "/build/sources/robotwin")
-        self.assertEqual(Path(self.stage.arguments[2]).name, "evaluation_cameras.py")
-        self.assertIn("policy remains in policy", " ".join(notes))
-        setup.assert_called_once_with("robotwin", "conda", options={"base_environment": "policy", **self.origin})
 
     def test_existing_combined_runtime_avoids_provisioning(self):
         self.session.catalogs["policy"]["manual_status"]["robotwin"] = None
@@ -256,95 +232,9 @@ class SourceManagerTests(unittest.TestCase):
             self.assertEqual(self.session.prepare_source(self.stage, "policy", {"env": "robotwin"},
                                                          model="smolvla", peft=False, preview=False), ("policy", ()))
 
-    def test_combined_source_uses_prefix_and_environment_overrides(self):
-        setup = unittest.mock.Mock(return_value=self.prepared)
-        self.stage.arguments.append('--env.obj_registries=["lightwheel","objaverse"]')
-        with patch.object(self.session, "lerobot", return_value=self.session.catalogs), \
-             patch.object(self.session, "prepare", return_value="policy"), \
-             patch("manage.subprocess.run", return_value=self.report), \
-             patch.dict(sys.modules, {"runtime_setup": SimpleNamespace(prepare_runtime=setup)}):
-            target, _ = self.session.prepare_source(self.stage, "policy", {"env": "robocasa"},
-                                                    model="smolvla", peft=False, preview=False)
-        self.assertEqual(target, "/managed")
-        self.assertEqual(self.stage.env[worker.ROOT_ENV], "/build/sources/robotwin")
-        self.assertNotIn(worker.SIMULATOR_ENV, self.stage.env)
-        self.assertNotIn(target, self.session.names)
-        self.assertEqual(setup.call_args.kwargs["options"]["obj_registries"], '["lightwheel","objaverse"]')
 
-    def test_libero_plus_reads_its_shared_native_libero_wrapper(self):
-        setup = unittest.mock.Mock(return_value=self.prepared)
-        with patch.object(self.session, "lerobot", return_value=self.session.catalogs), \
-             patch.object(self.session, "prepare", return_value="policy"), \
-             patch("manage.subprocess.run", return_value=self.report) as probe, \
-             patch.dict(sys.modules, {"runtime_setup": SimpleNamespace(prepare_runtime=setup)}):
-            self.session.prepare_source(self.stage, "policy", {"env": "libero_plus"},
-                                        model="smolvla", peft=False, preview=False)
-        source_code = probe.call_args.args[0][-1]
-        self.assertIn("/'envs'/'libero.py'", source_code)
-        self.assertNotIn("/'envs'/'libero_plus.py'", source_code)
 
-    def test_native_probe_preserves_custom_hub_paths_without_reading_credentials(self):
-        setup = unittest.mock.Mock(return_value=self.prepared)
-        with patch.object(self.session, "lerobot", return_value=self.session.catalogs), \
-             patch.object(self.session, "prepare", return_value="policy"), \
-             patch("manage.subprocess.run", return_value=self.report) as probe, \
-             patch.dict(sys.modules, {"runtime_setup": SimpleNamespace(prepare_runtime=setup)}):
-            self.session.prepare_source(self.stage, "policy", {"env": "robocasa"},
-                                        model="smolvla", peft=False, preview=False)
-        self.assertEqual(setup.call_args.kwargs["options"]["hub_environment"], self.origin["hub_environment"])
-        source_code = probe.call_args.args[0][-1]
-        self.assertNotIn("import torch", source_code)
-        with TemporaryDirectory(prefix="convlex-probe-paths-") as folder:
-            package = Path(folder) / "lerobot"
-            (package / "envs").mkdir(parents=True)
-            wrapper = package / "envs/robocasa.py"
-            wrapper.write_text("# native source\n", encoding="utf-8")
-            original_read = Path.read_bytes
-            def source_only(path):
-                if path != wrapper:
-                    raise AssertionError("The probe tried to read a non-source file.")
-                return original_read(path)
-            constants = SimpleNamespace(**self.origin["hub_environment"], HF_TOKEN="secret-never-export")
-            output = io.StringIO()
-            with patch.dict(sys.modules, {"huggingface_hub": SimpleNamespace(constants=constants)}), \
-                 patch.dict(os.environ, {"TORCH_HOME": "/custom/torch", "TRANSFORMERS_CACHE": "/custom/transformers",
-                                         "HF_MODULES_CACHE": "/custom/modules"}), \
-                 patch("importlib.util.find_spec", return_value=SimpleNamespace(submodule_search_locations=[str(package)])), \
-                 patch("importlib.metadata.distributions", return_value=[]), \
-                 patch.object(Path, "read_bytes", source_only), \
-                 patch.object(Path, "read_text", side_effect=AssertionError("Credential contents must not be read")), \
-                 redirect_stdout(output):
-                exec(source_code, {"__name__": "__native_probe__"})
-                report = json.loads(output.getvalue().partition(" ")[2])
-                custom_output = output.getvalue()
-                output.seek(0)
-                output.truncate()
-                for name in ("TORCH_HOME", "TRANSFORMERS_CACHE", "HF_MODULES_CACHE"):
-                    os.environ.pop(name, None)
-                os.environ["XDG_CACHE_HOME"] = str(Path(folder) / "native-cache")
-                exec(source_code, {"__name__": "__native_probe__"})
-                fallback = json.loads(output.getvalue().partition(" ")[2])["hub_environment"]
-            self.assertEqual(report["hub_environment"], self.origin["hub_environment"])
-            self.assertEqual(report["base_prefix"], sys.prefix)
-            self.assertEqual(report["hub_environment"]["TORCH_HOME"], "/custom/torch")
-            self.assertEqual(fallback["TORCH_HOME"], str(Path(folder) / "native-cache/torch"))
-            self.assertNotIn("TRANSFORMERS_CACHE", fallback)
-            self.assertNotIn("HF_MODULES_CACHE", fallback)
-            self.assertNotIn("secret-never-export", custom_output + output.getvalue())
-            self.assertNotIn("HF_TOKEN", report["hub_environment"])
 
-    def test_unexpected_hub_secret_values_are_rejected_before_setup(self):
-        invalid = {**self.origin, "hub_environment": {"HF_TOKEN": "must-not-be-reported"}}
-        report = SimpleNamespace(returncode=0, stderr="", stdout="CONVLEX_NATIVE_SOURCE " + json.dumps(invalid))
-        setup = unittest.mock.Mock(return_value=self.prepared)
-        with patch.object(self.session, "lerobot", return_value=self.session.catalogs), \
-             patch.object(self.session, "prepare", return_value="policy"), \
-             patch("manage.subprocess.run", return_value=report), \
-             patch.dict(sys.modules, {"runtime_setup": SimpleNamespace(prepare_runtime=setup)}):
-            with self.assertRaisesRegex(RuntimeError, "Invalid robocasa wrapper source report"):
-                self.session.prepare_source(self.stage, "policy", {"env": "robocasa"},
-                                            model="smolvla", peft=False, preview=False)
-        setup.assert_not_called()
 
     def test_existing_native_helpers_keep_revision_and_parallel_tracking(self):
         from manage import simulator_entrypoint
@@ -410,6 +300,16 @@ class SourceManagerTests(unittest.TestCase):
         self.assertIn("Cause: CUDA compiler is unavailable.", output.getvalue())
         self.assertIn("Full log: " + str(logfile), output.getvalue())
         self.assertNotIn("Traceback", output.getvalue())
+
+    def test_removed_source_bridge_fails_before_provisioning_in_preview_and_execution(self):
+        for preview in (True, False):
+            with patch.object(self.session, "lerobot", return_value=self.session.catalogs), \
+                 patch("manage.subprocess.run", side_effect=AssertionError("No source probe")):
+                with self.assertRaisesRegex(RuntimeError, "native LeRobot"):
+                    self.session.prepare_source(self.stage, "policy", {"env":"robotwin"},
+                                                model="smolvla", peft=False, preview=preview)
+        self.assertEqual(self.stage.arguments[0], "lerobot-eval")
+        self.assertFalse(self.stage.env)
 
 
 if __name__ == "__main__":

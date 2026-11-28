@@ -228,10 +228,6 @@ def run_command(command):
         if not command:
             raise ActivationError("A command is required for the Conda environment.")
         environment = clone_environment()
-        from native_runtime import native_invocation
-
-        if native_invocation(command) is not None:
-            command = [sys.executable, "-B", str(Path(__file__).with_name("native_runtime.py")), "--", *command]
         if os.name == "nt":
             # Windows CRT exec does not preserve Python's argv quoting or child
             # exit status. subprocess uses Windows-safe list quoting, no shell.

@@ -1,5 +1,7 @@
 # convLexecutor
 
+The interface forwards native arguments and manages jobs, logs and owned process cleanup. Batch inference, task scheduling, simulator processes, policy state, loading and video storage belong to LeRobot. It does not patch LeRobot functions or inject an unrequested environment mode. Older reports describe their dated implementations; the native-interface restoration report supersedes the withdrawn shared-process optimization.
+
 [한국어 README](README.ko.md)
 
 A job executor for LeRobot. Configure jobs interactively or run a queue of training, evaluation, and checkpoint resume jobs. The example queue covers base evaluation, trained-checkpoint evaluation, reset training, continuation with a fresh optimizer, and exact resume.
@@ -33,27 +35,15 @@ Imported component and training-option names are checked against the policy fiel
 
 Model-specific training options include supported loss controls and gradient-checkpointing settings. Nullable controls offer automatic/default behavior through `null`; leaving a field unselected preserves the checkpoint setting. The model templates document these optional values and available enumerated choices.
 
-The training option menu displays valid values from the selected local checkpoint instead of replacing them with constructor defaults. Unselected options remain inherited. For certified stock LIBERO evaluations, the executor reuses unchanged task descriptions and observation camera pixels for video recording. Custom environments and unknown renderer implementations retain native behavior. Simulator resets, settling steps, policy actions, and video orientation are preserved. This removes redundant requests; model inference and simulation initialization can still dominate evaluation time.
+The training option menu displays valid values from the selected local checkpoint; unselected options remain inherited.
 
 **Policy Evaluation Options** lists inference controls declared by the selected runtime's model configuration, including action steps per prediction, denoising steps, data type and compilation where supported. Imported jobs use `eval.policy_options`; the model templates document each discovered field. Unselected entries preserve checkpoint values. Increasing action steps reduces prediction frequency and changes the control policy; it is an explicit user choice. These controls do not make an oversized model fit every device or guarantee faster low-precision execution on a CPU.
-
-For PushT, the executor selects environment-state observations when a checkpoint explicitly requires the supported 16-value environment state and 2-value agent state without image inputs. Image checkpoints retain pixel observations. An explicit observation setting takes precedence. Required arguments added during planning appear in green in Settings.
-
-Native checkpoint tensors are read through host memory before LeRobot places the policy on the requested device, avoiding a second full checkpoint allocation on the accelerator. Parallel evaluation also shares declared weights in auxiliary frozen modules while keeping buffers and rollout state separate. This reduces avoidable copies; the model, activations and simulators must still fit the available memory.
-
-Known legacy dense MolmoAct2 configurations use a temporary compatibility view for evaluation or new training; original configurations, weights, and processor statistics are preserved. A complete local native policy snapshot initializes its architecture from metadata and loads its authoritative policy weights once, through LeRobot's strict loader. For new LoRA (Low-Rank Adaptation) training from a dense snapshot, native adapters are inserted after its weights are loaded. Saved adapter checkpoints keep their saved topology, while fresh policies and deferred weight loading retain native initialization. Legacy adapter or frozen-expert topologies that cannot be identified safely require their original loader.
-
-MolmoAct2 processor preparation downloads configuration/tokenizer assets without fetching unused base-model tensors. For the documented `lerobot/libero` and `HuggingFaceVLA/libero` Panda layout, coarse dataset labels receive the required 7-action/8-state dimension names; normalization behavior is unchanged. Explicit dimension-name overrides and names saved for exact resume are restored after native metadata initialization. Custom robot layouts still require their actual feature names. See the [standard LIBERO feature contract](https://huggingface.co/docs/lerobot/libero).
-
-WALL-X applies its native mixed-precision casting on host memory before CUDA placement. This avoids briefly placing its full float32 model on the GPU before reducing its precision. Native vocabulary initialization, weight loading and its final precision rules are preserved.
 
 Imported evaluation controls are checked against the selected runtime's effective option catalog, including inherited fields that a policy does not expose. LeRobot's evaluation automatic mixed precision applies to CUDA; it does not enable CPU autocast. Storage precision remains a separate model-specific setting.
 
 Evaluation checks required processor files before constructing a native model. Local files or Hub repository metadata identify an initialization-only export without downloading its full policy weights. Native custom processor factories retain their own behavior, and failed/offline metadata lookups fall back to native loading. Missing normalization statistics are never invented; use a complete fine-tuned export or migrate a legacy checkpoint that contains its original statistics.
 
 Training options also expose numeric optimizer tuples and named loss/scheduler settings declared by the selected model. Enter these as a JSON (JavaScript Object Notation) array or object, or keep the displayed default. Native GR00T adapters have their own rank, alpha, dropout and full-model controls; rank zero disables them. These use `train.policy_training`, while ordinary optimizer/loss settings use `train.policy_options`. Model formats show the supported fields and defaults without enabling optional overrides.
-
-Before loading evaluation weights, the executor checks a checkpoint's declared action shape against the environment. Matching shapes still require matching control semantics. For Wall-OSS training on the standard `lerobot/libero` front/wrist camera pair, it supplies the verified camera-slot mapping unless explicitly overridden. A dataset downloaded during execution receives the same check once its metadata is available.
 
 When dependency preparation fails before a model stage starts, the result includes a concise cause and a link to `executor/setup.log`. Saved runs also include reusable settings, a retry `run.py`, and a failed `status.json` with no completed model stages. Managed Conda clones use a metadata marker that Conda does not treat as a package record; confirmed preparation migrates the older executor marker before re-cloning, while inventory and dry runs remain read-only. A pinned evaluation environment can reuse a verified, already compatible managed descendant of that exact source; unrelated environments are excluded. Partial final episode batches save videos only for the requested episodes.
 
@@ -118,8 +108,6 @@ For a local training dataset, select its directory. If its `selection.json` reco
 
 The policy list marks models without a local checkpoint as <No Local Checkpoint>. The Hugging Face cache counts as local. Choose a checkpoint trained for the selected benchmark. Native training shows supported scope, LoRA (Low-Rank Adaptation), and training options from the selected LeRobot version. TinyVLA can train the action head or combine it with language-attention LoRA. Omitting the LoRA settings selects action-head training. Exact resume restores the prior settings and optimizer state.
 
-Verified saved camera aliases and known virtual camera slots are handled automatically while preserving the original checkpoint configuration and masks; explicit camera or policy overrides take precedence.
-
 Training Scope lists the compatible component combinations together. The executor checks local dataset and checkpoint inputs before training, preserves the original dataset, and shows required arguments it added in green in Settings. Failed subprocesses show a short cause and the full log path in Result.
 
 **Settings** shows the Conda environment for each stage, the reason it was selected, and the model and simulator package requirements with the versions found there. TinyVLA lists its model interpreter and the LeRobot dataset reader or evaluation runner separately. An unverified entry means the executor could not confirm it. `--dry-run` previews this information without installing packages. If dependency preparation changes the selection, the executor shows the resolved environment and saves it in the run script.
@@ -144,25 +132,7 @@ The first-party project is under [MIT](LICENSE). See [third-party sources](THIRD
 
 ## RoboTwin runtime
 
-On Linux x86-64, selecting RoboTwin for a confirmed evaluation automatically prepares its pinned source, robot/object assets, and compatible simulator environment when no verified runtime can be reused. The simulator runs in a separate interpreter so its NumPy and native-library requirements do not replace the policy environment's packages. Setup includes the matching CUDA PyTorch runtime, SAPIEN, MPlib, PyTorch3D, CuRobo, and the required upstream compatibility patches. An NVIDIA driver and a working Vulkan renderer are prerequisites. The manager tests rendered cameras and an actual simulation step before marking a runtime ready. The policy still runs through the installed LeRobot evaluator and checkpoint camera mapping.
-
-An existing setup remains usable through `ROBOTWIN_ROOT` or a discoverable `envs` package. The executor checks its required files and MPlib/NumPy compatibility and runs from the simulator asset root. [Pinned upstream integration guide](https://github.com/huggingface/lerobot/blob/145cc7ea53e5864bd5efec4e9bb70ee799e47bd8/docs/source/robotwin.mdx)
-
-## Managed source benchmark setup
-
-The first confirmed evaluation can also prepare LIBERO-plus, RoboCasa365, and VLABench from pinned upstream sources. These recipes clone the selected compatible LeRobot Conda environment into a manager-owned prefix, install the simulator's explicit dependencies, fetch its assets, and check the native LeRobot reset/action/step path. Setup does not download policy weights. Required model checkpoints remain a separate job setting.
-
-| Benchmark | Prepared runtime and assets |
-| --- | --- |
-| LIBERO-plus | The exact fork and robosuite 1.4.1, private LIBERO configuration, ImageMagick/fontconfig inside the new prefix, and the official 6.40 GB perturbation archive with its published checksum. The clone replaces its own stock `hf-libero`; the original Conda environment keeps its installation. |
-| RoboCasa365 | Pinned RoboCasa/robosuite source trees, compatible numerical libraries, kitchen textures and fixtures, and the selected object registries. The default is `lightwheel`. An explicit `--env.obj_registries` request adds its corresponding asset packs. Upstream source metadata stays intact; the runtime imports the pinned source directly to avoid RoboCasa's old `lerobot==0.3.3` installer requirement. |
-| VLABench | Pinned VLABench/path-planner source, MuJoCo 3.2.2, dm_control 1.0.22, Open3D, Rtree 1.4.1, and the official scene/object archives. Large Google Drive downloads use bounded HTTP (Hypertext Transfer Protocol) Range requests and resume from preserved partial files. The archives total 6.00 GB and the extracted asset set needs roughly 12 GB, with additional space for the environment and extraction. |
-
-Managed source runtimes live under `externals/.runtimes/` in this checkout. Set `CONVLEX_RUNTIME_CACHE` to an absolute path to use another disk. The cache records source revisions, asset hashes, dependency requirements, and the verified environment. An interrupted preparation never publishes a ready environment. Completed archives remain available for retries until the entire runtime passes package and physical checks; publication then removes the download directory. A later run reuses a compatible runtime and checks its physical simulation path again. Original LeRobot source, user datasets, checkpoints, and existing Conda environments are preserved.
-
-Managed source environments preserve the selected policy environment's Hugging Face and Torch cache paths. Value-free Conda activation hooks inherit supported runtime and model access variables in child-process memory and restore previous values on deactivation. Credential values are not copied into job settings, manifests, or hook files. Managed simulator and compiler paths take precedence.
-
-Fresh setup, physical reset and step, rendered cameras, and environment reuse were verified for all four source recipes with LeRobot 0.6.2 on Linux x86-64. RoboTwin also completed two queued synchronous jobs and an asynchronous job with batch size 2, six short episodes in total, using a temporary initialized policy. Script/log storage and worker cleanup after unexpected parent termination were verified. These checks establish installation and execution behavior; policy performance requires trained checkpoints and a separate evaluation.
+Native source benchmarks require an existing compatible LeRobot environment/plugin. The interface no longer injects split-simulator or evaluator hooks and rejects those retired bridges before probing or provisioning. Explicit source preparation utilities remain separate; installation/readiness alone does not establish native CLI support.
 
 For development smoke tests, point `CONVLEX_RUNTIME_CACHE` and job outputs to dedicated temporary folders and remove only those folders when the check finishes. Persistent simulator environments and assets are application dependencies needed for future runs; clearing them causes setup to run again. A missing driver, incompatible hardware, upstream download restriction, or unavailable source version produces a setup diagnosis and its log instead of a false ready status.
 

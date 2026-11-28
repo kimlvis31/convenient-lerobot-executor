@@ -15,13 +15,10 @@ import shutil
 import signal
 import sys
 import subprocess
-from tempfile import TemporaryDirectory
 from threading import current_thread, main_thread
 import time
 
 from adapters import Stage, read_json, require
-from checkpoint_compat import RESULT_PREFIX, checkpoint_candidate, validate_processor_states
-from pinned_policy import REVISION_FLAG, pinned_command, requested_revision
 from process_lifecycle import deferred_interrupts, owned_process, stop_process
 
 
@@ -611,60 +608,8 @@ def stage_failure_reason(logfile):
 
 @contextmanager
 def prepare_stage_checkpoint(command, stage, root, env, logfile, log, native):
-    reference = next((item.partition("=")[2] for item in command if item.startswith("--policy.path=")), None)
-    if not native or not reference:
-        yield command
-        return
-    conda, model = native
-    try:
-        revision = requested_revision(command)
-        original = pinned_command(command, stage.name, reference, revision, root)
-        if revision is not None and original is command:
-            log.write(f"Using the selected local checkpoint {reference}. Hub revision {revision} applies only to a repository ID.\n")
-        validate_processor_states(reference)
-    except (OSError, ValueError) as error:
-        log.write(f"CheckpointError: {error}\n")
-        log.flush()
-        raise StageFailure(stage.name, 1, logfile) from error
-    if not checkpoint_candidate(reference, model, stage.name):
-        yield original
-        return
-
-    with TemporaryDirectory(prefix="convlexecutor-checkpoint-") as directory:
-        path = Path(directory) / "pretrained_model"
-        helper = Path(__file__).with_name("checkpoint_compat.py").resolve()
-        options = ["python", "-B", str(helper), "--policy", reference, "--model", model, "--output", str(path)]
-        if model in {"molmoact2", "wall_x"}:
-            options.extend(("--stage", stage.name))
-        if revision:
-            options.extend(("--revision", revision))
-        log.write(f"Checking checkpoint processor format: {reference}\n")
-        log.flush()
-        with owned_process(conda_command(conda, stage.environment, options), cwd=root, env=env,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                           errors="replace") as process:
-            output, _ = process.communicate()
-        report = None
-        for line in output.splitlines():
-            if line.startswith(RESULT_PREFIX):
-                report = line[len(RESULT_PREFIX):]
-            else:
-                log.write(line + "\n")
-        if process.returncode:
-            log.flush()
-            raise StageFailure(stage.name, process.returncode, logfile)
-        if report == json.dumps(str(path)) and path.is_dir():
-            log.write("Using a temporary conversion of the legacy checkpoint.\n")
-            log.flush()
-            command = [f"--policy.path={path}" if item.startswith("--policy.path=") else item
-                       for item in command if not item.startswith(REVISION_FLAG)]
-        elif report != "null":
-            log.write("CheckpointError: No valid result was returned by checkpoint preparation.\n")
-            log.flush()
-            raise StageFailure(stage.name, 1, logfile)
-        else:
-            command = original
-        yield command
+    """Legacy context API: pass commands and checkpoint references unchanged."""
+    yield command
 
 
 def run_stage(command, stage, root, logfile, update, write_message=None, *, native=None):

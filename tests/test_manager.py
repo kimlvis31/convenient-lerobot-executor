@@ -1028,35 +1028,18 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(environments.prepare("preferred", model="act", benchmark="pusht"), "sim_b")
         process.assert_not_called()
 
-    def test_legacy_checkpoint_conversion_rewrites_only_the_stage_command(self):
+    def test_checkpoint_paths_and_revisions_are_never_automatically_converted(self):
         stage = Stage("eval", "lerobot", [], (), 1)
         source = self.root / "legacy"
         source.mkdir()
-        for name in ("config.json", "model.safetensors"):
-            (source / name).write_bytes(b"source")
+        (source / "config.json").write_bytes(b"source")
         command = ["lerobot-eval", f"--policy.path={source}", "--policy.pretrained_revision=abc", "--seed=0"]
         logfile = self.root / "eval.log"
-
-        def helper(arguments, **kwargs):
-            output = Path(arguments[arguments.index("--output") + 1])
-            output.mkdir()
-            self.assertIn("--revision", arguments)
-            process = unittest.mock.Mock()
-            process.communicate.return_value = ("MANAGER_CHECKPOINT " + json.dumps(str(output)) + "\n", None)
-            process.returncode = 0
-            return process
-
-        with patch("runner.subprocess.Popen", side_effect=helper) as launch, logfile.open("w") as log:
+        with patch("runner.owned_process", side_effect=AssertionError("No automatic conversion")), logfile.open("w") as log:
             with prepare_stage_checkpoint(command, stage, self.root, {}, logfile, log, ("conda", "vqbet")) as prepared:
-                self.assertTrue(prepared[1].startswith("--policy.path="))
-                converted = Path(prepared[1].partition("=")[2])
-                self.assertTrue(converted.is_dir())
-                self.assertEqual(prepared[2:], ["--seed=0"])
-        self.assertEqual(launch.call_count, 1)
-        self.assertFalse(converted.exists())
+                self.assertIs(prepared, command)
         self.assertEqual((source / "config.json").read_bytes(), b"source")
-        self.assertIn("--policy.pretrained_revision=abc", command)
-        self.assertIn("temporary conversion", logfile.read_text())
+        self.assertEqual(logfile.read_text(), "")
 
     def test_base_uses_its_conda_name(self):
         prefix = self.root / "miniconda3"
@@ -1223,8 +1206,8 @@ class ManagerTests(unittest.TestCase):
                 self.assertEqual(stage.units, 5)
                 self.assertEqual(stage.eval_batches, 3)
                 self.assertIn("--eval.batch_size=2", stage.arguments)
-                self.assertIn("--eval.use_async_envs=false", stage.arguments)
-                self.assertEqual(stage.auto_flags, ("eval.use_async_envs",))
+                self.assertFalse(any(a.startswith("--eval.use_async_envs=") for a in stage.arguments))
+                self.assertEqual(stage.auto_flags, ())
                 settings["eval"]["tasks"] = [task, "second"]
                 with self.assertRaisesRegex(ValueError, "one evaluation task"):
                     adapter.evaluate(True)
@@ -1458,31 +1441,22 @@ class ManagerTests(unittest.TestCase):
         self.assertLess(stage.arguments.index("--policy.text_loss_weight=0.0"),
                         stage.arguments.index("--policy.push_to_hub=false"))
 
-    def test_training_preflight_reuses_only_an_applicable_saved_camera_map(self):
+    def test_training_does_not_infer_camera_remapping_from_another_saved_configuration(self):
         dataset = self.root / "dataset"
         (dataset / "meta").mkdir(parents=True)
-        source = "observation.images.image"
-        target = "observation.images.camera1"
-        metadata = dataset / "meta/info.json"
-        metadata.write_text(json.dumps({"features": {source: {"dtype": "video", "shape": [3, 16, 16]}}}),
-                            encoding="utf-8")
+        (dataset / "meta/info.json").write_text(json.dumps({"features": {"observation.images.image": {"dtype":"video","shape":[3,16,16]}}}))
         checkpoint = self.root / "model"
         checkpoint.mkdir()
-        (checkpoint / "config.json").write_text(json.dumps({
-            "type": "smolvla", "input_features": {target: {"type": "VISUAL", "shape": [3, 16, 16]}},
-        }), encoding="utf-8")
-        (checkpoint / "train_config.json").write_text(json.dumps({
-            "dataset": {"repo_id": "example/dataset"}, "rename_map": {source: target},
-        }), encoding="utf-8")
+        (checkpoint / "config.json").write_text(json.dumps({"type":"smolvla"}))
+        (checkpoint / "train_config.json").write_text(json.dumps({"dataset":{"repo_id":"example/dataset"},"rename_map":{"source":"target"}}))
         job = sample_settings()
         job["train"].update(dataset_root=str(dataset), pretrained=str(checkpoint))
-        adapter = NativeAdapter(job, "test", self.root, self.external, self.envs)
-        stage = adapter.train()
-        self.assertIn("rename_map", stage.auto_flags)
-        self.assertIn(f'--rename_map={{"{source}":"{target}"}}', stage.arguments)
-        job["train"]["dataset"] = "another/dataset"
-        with self.assertRaisesRegex(ValueError, "checkpoint camera inputs do not match"):
-            adapter.train()
+        stage = NativeAdapter(job, "test", self.root, self.external, self.envs).train()
+        self.assertNotIn("rename_map", stage.auto_flags)
+        self.assertFalse(any(arg.startswith("--rename_map=") for arg in stage.arguments))
+        job["train"]["extra"] = ['--rename_map={"source":"chosen"}']
+        stage = NativeAdapter(job, "test", self.root, self.external, self.envs).train()
+        self.assertIn('--rename_map={"source":"chosen"}', stage.arguments)
 
     def test_wall_oss_native_camera_slots_accept_dataset_feature_names(self):
         from training_preflight import native_training_preflight
@@ -1802,25 +1776,23 @@ class ManagerTests(unittest.TestCase):
                                             else ["first", "second"],
                                             task_ids=[0, 1] if kind in ("libero", "libero_plus", "robomme") else [])
                     stage = NativeAdapter(settings, "run", self.root, self.external, self.envs).evaluate(False)
-                    self.assertEqual(Path(stage.arguments[2]).name, "parallel_eval.py")
+                    self.assertEqual(stage.arguments[0], "lerobot-eval")
                     self.assertEqual(stage.arguments.count("--env.max_parallel_tasks=2"), 1)
                     self.assertIn(f"--policy.type={model}", stage.arguments)
 
-    def test_parallel_entrypoint_preserves_camera_mapping_and_source_simulator_hooks(self):
+    def test_parallel_entrypoint_keeps_user_options_and_native_command(self):
         from manage import simulator_entrypoint
-
         settings = sample_settings()
-        settings["eval"].update(parallel_tasks=2, policy=None)
+        settings["eval"].update(parallel_tasks=2, policy=None, extra=['--rename_map={"source":"chosen"}'])
         for kind in ("libero", "libero_plus", "robotwin"):
             with self.subTest(kind=kind):
                 settings["eval"].update(env=kind, task_ids=[])
-                with patch("adapters.camera_mapping", return_value={"source": "checkpoint"}):
-                    stage = NativeAdapter(settings, "run", self.root, self.external, self.envs).evaluate(True)
+                stage = NativeAdapter(settings, "run", self.root, self.external, self.envs).evaluate(True)
+                original = list(stage.arguments)
                 simulator_entrypoint(stage)
-                self.assertEqual(Path(stage.arguments[2]).name, "parallel_eval.py")
-                self.assertIn('--rename_map={"source":"checkpoint"}', stage.arguments)
-                self.assertIn("--env.max_parallel_tasks=2", stage.arguments)
-                self.assertTrue(any(a.startswith("--policy.path=") for a in stage.arguments))
+                self.assertEqual(stage.arguments, original)
+                self.assertEqual(stage.arguments[0], "lerobot-eval")
+                self.assertIn('--rename_map={"source":"chosen"}', stage.arguments)
 
     def test_native_multitask_wizard_exposes_parallel_count_independently_of_batch(self):
         answers = io.StringIO("1\n5\n2\n0\ncpu\n3\n0,1,2\n10\nrelative\n256\n\n")

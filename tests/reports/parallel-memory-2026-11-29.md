@@ -1,5 +1,7 @@
 # Parallel evaluation memory verification — 2026-11-28–29
 
+> Withdrawn as a parallelism-preserving optimization: this version disabled native per-environment parallel execution. Its memory/time measurements describe that changed behavior and are not evidence of preserving the original parallelism. The native-interface restoration supersedes it.
+
 Development and commits were made in the external solid-state drive checkout. The server
 validation checkout received the candidate only through GitHub and `git pull`.
 The production server checkout was left at `ee572da` until verification passed.

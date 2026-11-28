@@ -10,9 +10,7 @@ from pathlib import Path
 import re
 import sys
 
-from evaluation_cameras import camera_mapping, observation_arguments
 from evaluation_capabilities import stock_evaluation_issue
-from training_preflight import native_training_preflight
 
 
 SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
@@ -378,6 +376,8 @@ class NativeAdapter:
 
     def train(self):
         cfg = self.settings["train"]
+        if self.settings["model"] == "gaussian_actor":
+            raise ValueError("Gaussian Actor uses its separate reinforcement-learning launcher, not lerobot-train.")
         required = {"steps", "save_freq"}
         if isinstance(cfg, dict) and not cfg.get("resume"):
             required |= {"dataset", "batch", "device", "seed"}
@@ -436,7 +436,6 @@ class NativeAdapter:
         explicit = dict(arg[2:].split("=", 1) for arg in (*scope_flags, *extra)
                         if arg.startswith("--") and "=" in arg)
         automatic.update(required_scope_flags(cfg, model, explicit))
-        automatic.update(native_training_preflight(self.settings))
         args += scope_flags + [flag(name, value) for name, value in automatic.items()]
         save_checkpoint = self.settings.get("save_outputs", True) or "eval" in self.settings
         args += [flag("output_dir", output), flag("job_name", self.run_name), flag("steps", steps),
@@ -496,12 +495,7 @@ class NativeAdapter:
         if parallel > 1:
             if kind in SINGLE_TASK_BENCHMARKS:
                 raise ValueError(f"The {kind} benchmark has one task per job; use batch for parallel episodes.")
-        if parallel > 1 or episodes % min(batch, episodes):
-            # Share the native evaluator instrumentation for a partial final
-            # vector batch too: it caps rendered videos at counted episodes.
-            command = ["python", "-u", str(Path(__file__).with_name("parallel_eval.py").resolve())]
-        else:
-            command = ["lerobot-eval"]
+        command = ["lerobot-eval"]
         args = [*command, flag("env.type", kind), flag("env.task", ",".join(tasks)),
                 flag("env.max_parallel_tasks", parallel),
                 flag("eval.n_episodes", episodes), flag("eval.batch_size", batch),
@@ -555,32 +549,6 @@ class NativeAdapter:
                                  {"config_path", "policy.type", "policy.path", "env.max_parallel_tasks",
                                   "env.task_ids", "env.episode_length", "eval.record_repo_id", "eval.recording_repo_id"})
         automatic = ()
-        from evaluation_efficiency import shared_environment_arguments
-
-        shared = shared_environment_arguments(args)
-        if shared:
-            args += shared
-            automatic = ("eval.use_async_envs",)
-        elif kind in SINGLE_TASK_BENCHMARKS and min(batch, episodes) > 1 and not any(
-            argument.startswith("--eval.use_async_envs=") for argument in args
-        ):
-            # This still batches predictions; PushT/ALOHA subprocess workers
-            # do not reliably register their environments.
-            args.append("--eval.use_async_envs=false")
-            automatic = ("eval.use_async_envs",)
-        if self.key == "native":
-            observations = observation_arguments(args)
-            if observations:
-                args.extend(observations)
-                automatic += tuple(argument[2:].partition("=")[0] for argument in observations)
-            mapping = camera_mapping(args, model=self.settings["model"])
-            if mapping:
-                args.append(flag("rename_map", mapping))
-                automatic += ("rename_map",)
-            if command == ["lerobot-eval"] and (mapping is None or observations is None or kind in {"robotwin", "libero_plus"}):
-                # Resolve pending checkpoints and initialize source-specific evaluation runtimes.
-                helper = Path(__file__).with_name("evaluation_cameras.py").resolve()
-                args[:len(command)] = ["python", "-u", str(helper)]
         headless_mujoco = (kind in {"aloha", "robocasa", "vlabench"} and sys.platform == "linux"
                            and not (os.environ.get("DISPLAY") or os.environ.get("MUJOCO_GL")))
         env = {}
