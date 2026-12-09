@@ -289,3 +289,31 @@ class ProfileMenuAndWorkerTests(unittest.TestCase):
                  and isinstance(node.func, ast.Name) and node.func.id == "trace_inference"]
         self.assertEqual(len(calls), 1)
         self.assertEqual([arg.id for arg in calls[0].args[:2]], ["model", "run_action_model"])
+
+    def test_tiny_worker_readiness_and_external_runtime_metadata(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        import json
+        from inference_profile_tiny import describe_worker, prepare_worker
+
+        order = []
+        ready_path = MagicMock()
+        def read_ready(**kwargs):
+            order.append("ready")
+            return json.dumps({"status": "TINYVLA_READY", "profile_device": "cuda:1",
+                               "profile_device_name": "worker device", "seed": 42,
+                               "versions": {"torch": "worker-version"}})
+        ready_path.read_text.side_effect = read_ready
+        channel = MagicMock()
+        channel.__truediv__.return_value = ready_path
+        policy = SimpleNamespace(_ensure_worker=lambda: order.append("load"), _channel=channel)
+        worker = prepare_worker(policy)
+        self.assertEqual(order, ["load", "ready"])
+        result = {"device": "cpu", "torch_version": "proxy-version", "timing": {}}
+        describe_worker(result, worker)
+        self.assertEqual(result["device"], "cuda:1")
+        self.assertEqual(result["proxy_device"], "cpu")
+        self.assertEqual(result["torch_version"], "worker-version")
+        self.assertEqual(result["proxy_torch_version"], "proxy-version")
+        self.assertIn("worker RNG advances", result["timing"]["sampling"])
+        self.assertIn("model loading", result["timing"]["method"])

@@ -140,6 +140,9 @@ def prepare_profile(args):
     def prepare():
         # Reload a clean input and reset any per-episode state outside the clock.
         from copy import deepcopy
+        if args.policy == "tinyvla" and "worker_runtime" not in holder:
+            from inference_profile_tiny import prepare_worker
+            holder["worker_runtime"] = prepare_worker(policy)
         policy.reset()
         reset = getattr(preprocessor, "reset", None)
         if reset:
@@ -171,7 +174,6 @@ def profile(args):
             from inference_profile_tiny import worker_parameters
             runtime.prepare()
             result["parameters"] = worker_parameters(policy, runtime.holder["batch"])
-            result["timing"]["sampling"] = "Same observation; external worker advances its own random generator."
     finally:
         close = getattr(policy, "close", None)
         if callable(close):
@@ -187,7 +189,8 @@ def profile(args):
         core = policy.model.vlm_with_expert
         result["layers"] = {"text": len(core.get_vlm_model().text_model.layers), "action_expert": len(core.lm_expert.layers)}
     if external:
-        result["timing_scope"] = "Proxy request through completed worker response including transport"
+        from inference_profile_tiny import describe_worker
+        describe_worker(result, runtime.holder["worker_runtime"])
     return result
 
 
@@ -212,6 +215,8 @@ def format_report(result):
         rows.append(p["reason"])
     if result.get("timing_scope"):
         rows.append(result["timing_scope"])
+        rows.append(f"프록시 장치 {result.get('proxy_device')} · 작업자 PyTorch {result.get('torch_version')}")
+        rows.append("작업자 난수 상태는 추론마다 진행됩니다.")
     return "\n".join(rows)
 
 
