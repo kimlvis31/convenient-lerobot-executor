@@ -55,7 +55,7 @@ def _validate_spec(name, spec):
 def _validate_descriptor(name, entry):
     if not _NAME.fullmatch(name) or name in POLICY_NAMES:
         raise ValueError(f"Expected an external policy name, got {name!r}.")
-    _keys(entry, (), {"prediction", "components", "sample", "policy_options"})
+    _keys(entry, (), {"prediction", "components", "sample", "policy_options", "default_checkpoint"})
     if entry.get("prediction", "select_action") not in ("select_action", "action_chunk"):
         raise ValueError(f"Unsupported prediction for {name}.")
     components = entry.get("components", {})
@@ -106,6 +106,16 @@ def load_custom_policies():
     except ValueError as exc:
         raise ValueError(f"Invalid custom policy descriptor {path}: {exc}") from exc
     return policies
+
+
+def default_checkpoint_path(value):
+    """Validate one optional inventory hint independently of other policies."""
+    if not _text(value) or not Path(value).is_absolute():
+        raise ValueError("default_checkpoint must be an absolute local directory path.")
+    path = Path(value).resolve()
+    if path.is_relative_to(Path(__file__).resolve().parents[1]):
+        raise ValueError("Keep default_checkpoint outside the convLexecutor checkout.")
+    return path
 
 
 def descriptor_for(model):

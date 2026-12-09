@@ -246,7 +246,9 @@ class ManagerTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        hub_cache = patch.dict("os.environ", {"HF_HUB_CACHE": str(self.root / "hub")})
+        hub_cache = patch.dict("os.environ", {"HF_HUB_CACHE": str(self.root / "hub"),
+                                               "XDG_CONFIG_HOME": str(self.root / "config"),
+                                               "CONVLEX_CUSTOM_POLICIES": ""})
         hub_cache.start()
         self.addCleanup(hub_cache.stop)
         self.logs = self.root / "executor/log"
@@ -371,6 +373,56 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(resumed.arguments[resumed.arguments.index("--resume-state") + 1], str(state))
         self.assertNotIn("--model", resumed.arguments)
         self.assertIsNone(resumed.start)
+
+    def test_declared_external_checkpoint_is_the_menu_default_without_scanning_its_tree(self):
+        from manage import choose_model
+
+        default = self.root / "private/model"
+        other = self.root / "outputs/other"
+        for path in (default, other, default / "unrelated"):
+            path.mkdir(parents=True)
+            (path / "config.json").write_text('{"type":"demo"}')
+            (path / "model.safetensors").write_bytes(b"test")
+        registry = self.root / "policies.json"
+        registry.write_text(json.dumps({"policies": {"demo": {"default_checkpoint": str(default)}}}))
+        with patch.dict("os.environ", {"CONVLEX_CUSTOM_POLICIES": str(registry)}):
+            inventory = scan(self.root, self.external, self.logs)
+        self.assertEqual(inventory.default_checkpoints, {"demo": default})
+        self.assertCountEqual(inventory.models, [(other, "demo"), (default, "demo")])
+        self.assertFalse(inventory.native_resume)
+        self.assertFalse(inventory.warnings)
+        with patch("sys.stdin", io.StringIO("\n\n2\n3\n")), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(choose_model(inventory, "demo"), str(default))
+            self.assertEqual(choose_model(inventory, "demo", optional=True), str(default))
+            self.assertEqual(choose_model(inventory, "demo", optional=True), "")
+            self.assertEqual(choose_model(inventory, "demo", optional=True), str(other))
+        self.assertIn("Initialize a New Model", out.getvalue())
+        with patch("inventory.load_custom_policies", return_value={"demo": {"default_checkpoint": str(other)}}):
+            inventory = scan(self.root, self.external, self.logs)
+        self.assertEqual(inventory.models, [(other, "demo")])
+        self.assertEqual(inventory.default_checkpoints, {"demo": other})
+
+    def test_invalid_default_checkpoints_warn_independently_and_preserve_other_choices(self):
+        from manage import choose_model
+
+        path = self.root / "private/demo"
+        path.mkdir(parents=True)
+        (path / "config.json").write_text('{"type":"demo"}')
+        (path / "model.safetensors.index.json").write_text('{"weight_map":{"weight":"part.safetensors"}}')
+        policies = {"demo": {"default_checkpoint": str(path)}, "wrong": {"default_checkpoint": str(path)},
+                    "missing": {"default_checkpoint": str(self.root / "missing")},
+                    "relative": {"default_checkpoint": "relative/path"}}
+        with patch("inventory.load_custom_policies", return_value=policies):
+            self.assertFalse(scan(self.root, self.external, self.logs).models)
+            (path / "part.safetensors").write_bytes(b"test")
+            inventory = scan(self.root, self.external, self.logs)
+        self.assertEqual(inventory.default_checkpoints, {"demo": path})
+        self.assertEqual(len(inventory.warnings), 3)
+        with contextlib.redirect_stdout(io.StringIO()) as out, patch("sys.stdin", io.StringIO("\n")):
+            show(inventory, [])
+            self.assertEqual(choose_model(inventory, "missing", optional=True), "")
+        for model in ("wrong", "missing", "relative"):
+            self.assertIn(f"Skipping default checkpoint for {model}", out.getvalue())
 
     def test_inventory_rejects_incomplete_datasets_and_checkpoints(self):
         for name in ("complete", "partial"):

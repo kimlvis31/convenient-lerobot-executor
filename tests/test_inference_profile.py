@@ -589,11 +589,15 @@ class ExternalProfileTests(unittest.TestCase):
         import json
         import os
         from unittest.mock import patch
-        from custom_policies import load_custom_policies, validate_policy_options
+        from custom_policies import default_checkpoint_path, load_custom_policies, validate_policy_options
 
         spec = {"choices": [0, 1], "default": 0}
         entry = {"prediction": "action_chunk", "components": "smolvla",
-                 "policy_options": {"scheme": spec}}
+                 "default_checkpoint": str(ROOT.parent / "export"), "policy_options": {"scheme": spec}}
+        self.assertEqual(default_checkpoint_path(entry["default_checkpoint"]), ROOT.parent / "export")
+        for invalid in ("relative/model", str(ROOT / "inside"), 123, None):
+            with self.assertRaises(ValueError):
+                default_checkpoint_path(invalid)
         with patch.dict(os.environ, {"CONVLEX_CUSTOM_POLICIES": str(ROOT / "inside.json")}):
             with self.assertRaisesRegex(ValueError, "outside"):
                 load_custom_policies()

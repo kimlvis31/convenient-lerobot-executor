@@ -50,6 +50,7 @@ Use `~/.config/convlexecutor/custom_policies.json` (or `$XDG_CONFIG_HOME/convlex
 {
   "policies": {
     "lab_policy": {
+      "default_checkpoint": "/absolute/path/to/exported-model",
       "policy_options": {
         "layer_skip_scheme": {
           "label": "Layer Skip Scheme",
@@ -73,7 +74,9 @@ Use `~/.config/convlexecutor/custom_policies.json` (or `$XDG_CONFIG_HOME/convlex
 }
 ```
 
-All four sections under the policy ID are optional.
+All fields under the policy ID are optional.
+
+- **default_checkpoint** points to one absolute directory outside this checkout. Use a local export with a readable `config.json` whose `type` matches the policy ID and nonempty, readable `model.safetensors` or an index with all its shards. The inventory checks only the specified directory and does not load tensors or validate processor compatibility. Press Enter to use it for training initialization, evaluation or profiling. You can still choose another checkpoint, enter a path or initialize a new model for training. A missing or invalid default produces an inventory warning and leaves the usual choices available. It never selects a training resume state. For automatic profiling, the checkpoint's observation names and shapes must match the recorded sample.
 
 - **policy_options** declares flat policy configuration fields. Each field requires distinct scalar choices of one type and a matching default. The label is optional. Press Enter on **Use Policy or Checkpoint Default** to omit that override. The declared default never overwrites a saved checkpoint. Paths, credentials and executor-managed configuration fields are restricted.
 - **prediction** defaults to `select_action` after reset. Choose `action_chunk` only if `predict_action_chunk` supports a fresh call with that observation.

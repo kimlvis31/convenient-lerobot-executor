@@ -253,6 +253,8 @@ def choose_model(inventory, model, optional=False):
     options = [(p, model_location(inventory, p)) for p, kind in inventory.models if kind == model]
     if optional:
         options.insert(0, ("", "Use the Base Model" if model == "tinyvla" else "Initialize a New Model"))
+    if preferred := inventory.default_checkpoints.get(model):
+        options.sort(key=lambda option: option[0] != preferred)
     return select_path("Model Path or Repository Name" if model != "tinyvla" else "Model Directory", options,
                        optional=optional, convert=path_value if model == "tinyvla" else policy_value)
 

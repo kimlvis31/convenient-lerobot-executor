@@ -7,6 +7,7 @@ from pathlib import Path
 
 from adapters import native_peft_checkpoint, native_training_step, read_json, require, weights
 from checkpoint_compat import legacy_tdmpc_config
+from custom_policies import default_checkpoint_path, load_custom_policies
 from runner import run_log_directories, styled
 
 
@@ -19,6 +20,8 @@ class Inventory:
     tiny_resume: list[Path] = field(default_factory=list)
     results: list[Path] = field(default_factory=list)
     settings: list[Path] = field(default_factory=list)
+    default_checkpoints: dict[str, Path] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
 
 def metadata(path):
@@ -49,6 +52,36 @@ def cached_snapshots():
 def model_location(inventory, path):
     origin = inventory.cached_models.get(path)
     return f"[Hugging Face cache] {origin} · {path}" if origin else str(path)
+
+
+def _add_default_checkpoints(result):
+    try:
+        policies = load_custom_policies()
+    except (ValueError, OSError, RuntimeError) as exc:
+        result.warnings.append(f"Cannot read custom checkpoint defaults: {exc}")
+        return
+    for model, entry in policies.items():
+        if "default_checkpoint" not in entry:
+            continue
+        try:
+            path = default_checkpoint_path(entry["default_checkpoint"])
+            config = read_json(require(path / "config.json"))
+            if not isinstance(config, dict) or config.get("type") != model:
+                raise ValueError(f"Expected config.json type {model!r} in {path}.")
+            # Validate the exact export directory only. Never walk its parent or
+            # infer training state from this optional initialization checkpoint.
+            weights(path)
+            files = ["model.safetensors"] if (path / "model.safetensors").is_file() else set(
+                read_json(path / "model.safetensors.index.json")["weight_map"].values())
+            for filename in files:
+                with (path / filename).open("rb"):
+                    pass
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as exc:
+            result.warnings.append(f"Skipping default checkpoint for {model}: {exc}")
+            continue
+        result.default_checkpoints[model] = path
+        if (path, model) not in result.models:
+            result.models.append((path, model))
 
 
 def scan(root, external, log_root):
@@ -125,6 +158,7 @@ def scan(root, external, log_root):
                     latest = path.parent.parent / "last"
                     if not latest.is_dir() or path.parent.resolve() == latest.resolve():
                         result.results.append(path / "train_config.json")
+    _add_default_checkpoints(result)
     for directory in run_log_directories(root, log_root):
         imported = directory / "script.py"
         result.settings.append(imported if imported.is_file() else directory / "run.py")
@@ -133,6 +167,8 @@ def scan(root, external, log_root):
 
 
 def show(inventory, environments, limit=None):
+    for warning in inventory.warnings:
+        print(styled(f"Warning: {warning}", "33"))
     datasets = [f"{path} · {info['selected_episodes']} selected training episode(s)" if "selected_episodes" in info
                 else f"{path} · metadata lists {info.get('total_episodes', '?')} episodes"
                 for path, info in inventory.datasets]
