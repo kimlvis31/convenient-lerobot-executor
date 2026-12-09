@@ -21,6 +21,7 @@ from .worker_builder import build_worker
 class TinyVLAPolicy(PreTrainedPolicy):
     config_class = TinyVLAConfig
     name = "tinyvla"
+    worker_builder = staticmethod(build_worker)
 
     def __init__(self, config, **kwargs):
         super().__init__(config)
@@ -70,7 +71,7 @@ class TinyVLAPolicy(PreTrainedPolicy):
             inference_python = next((path for path in candidates if path.is_file()), candidates[0])
         if not inference_python.is_file():
             raise FileNotFoundError(f"TinyVLA interpreter not found: {inference_python}")
-        generated, source_hash = build_worker(step7.read_text(encoding="utf-8"))
+        generated, source_hash = self.worker_builder(step7.read_text(encoding="utf-8"))
         logs = (Path(self.config.worker_log_dir).expanduser().resolve()
                 if self.config.worker_log_dir else workspace / "logs")
         logs.mkdir(parents=True, exist_ok=True)

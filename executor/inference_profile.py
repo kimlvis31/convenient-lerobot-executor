@@ -1,0 +1,198 @@
+"""Profile the native policy in its own environment using one recorded observation."""
+import argparse
+from contextlib import nullcontext
+from importlib.metadata import version
+import json
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--policy", required=True)
+    p.add_argument("--checkpoint", required=True)
+    p.add_argument("--dataset", required=True, help="LeRobot dataset repository ID")
+    p.add_argument("--dataset-root", type=Path, help="Optional existing local dataset directory")
+    p.add_argument("--episode", type=int, help="Restrict to one original LeRobot episode index")
+    p.add_argument("--frame", type=int, default=0, help="Zero-based row in selected episode or full dataset")
+    p.add_argument("--device", help="Native policy device (default: checkpoint setting)")
+    p.add_argument("--warmups", type=int, default=3)
+    p.add_argument("--repeats", type=int, default=10)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--tiny-python", help="TinyVLA worker interpreter")
+    p.add_argument("--rename-map", default="{}", help="JSON object mapping recorded observation keys to policy keys")
+    return p
+
+
+def observation_batch(row, rename_map):
+    import torch
+
+    batch = {}
+    for key, item in row.items():
+        if key.startswith("observation.") or key in {"task", "task_index", "subtask", "subtask_index", "robot_type"}:
+            name = rename_map.get(key, key)
+            if name in batch:
+                raise ValueError(f"Duplicate input after renaming: {name}")
+            if isinstance(item, torch.Tensor):
+                batch[name] = item.unsqueeze(0)
+            elif isinstance(item, (str, int, float)):
+                batch[name] = [item] if isinstance(item, str) else torch.as_tensor([item])
+            else:
+                raise ValueError(f"Unsupported dataset value for {key}: {type(item).__name__}")
+    if not any(key.startswith("observation.") for key in batch):
+        raise ValueError("The selected frame contains no policy observations.")
+    return batch
+
+
+def prepare_profile(args):
+    """Build native policy and real input. Call prepare() then infer() for a direct prediction."""
+    from types import SimpleNamespace
+    import torch
+    from lerobot.configs import PreTrainedConfig
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from lerobot.policies.factory import make_policy, make_pre_post_processors
+    from lerobot.utils.import_utils import register_third_party_plugins
+    from lerobot.utils.random_utils import set_seed
+    from inference_profile_catalog import POLICY_NAMES, predict_once
+
+    if args.policy not in POLICY_NAMES:
+        raise ValueError(f"No verified inference entry for {args.policy}; available: {', '.join(POLICY_NAMES)}")
+    if args.frame < 0 or (args.episode is not None and args.episode < 0) or args.repeats < 1 or args.warmups < 0:
+        raise ValueError("Frame and warmups must be nonnegative, repeats positive.")
+    if args.dataset_root and not (args.dataset_root / "meta/info.json").is_file():
+        raise ValueError(f"Missing local dataset metadata: {args.dataset_root / 'meta/info.json'}")
+    rename = json.loads(args.rename_map)
+    if not isinstance(rename, dict) or not all(isinstance(v, str) and v.startswith("observation.") and
+                                               k.startswith("observation.") for k, v in rename.items()):
+        raise ValueError("--rename-map must map observation feature names to observation feature names.")
+    register_third_party_plugins()
+    set_seed(args.seed)
+    data = LeRobotDataset(args.dataset, root=args.dataset_root, episodes=[args.episode] if args.episode is not None else None)
+    if args.frame >= len(data):
+        raise ValueError(f"Frame {args.frame} outside dataset with {len(data)} rows.")
+    row = data[args.frame]
+    # Recorded actions and future supervision are not policy observations.
+    missing = set(rename) - set(row)
+    if missing:
+        raise ValueError(f"Rename source not present in recorded frame: {sorted(missing)}")
+    observation_batch(row, rename)  # check collisions before running processors
+    raw = observation_batch(row, {})
+    robot_type = getattr(data.meta, "robot_type", None)
+    if isinstance(robot_type, str) and robot_type and "robot_type" not in raw:
+        raw["robot_type"] = [robot_type]
+    if args.policy == "tinyvla":
+        from lerobot_policy_tinyvla.configuration_tinyvla import TinyVLAConfig
+        from inference_profile_tiny import make_proxy
+        checkpoint = Path(args.checkpoint).expanduser().resolve()
+        if not (checkpoint / "config.json").is_file():
+            raise ValueError("TinyVLA requires its real local model directory.")
+        if args.device and args.device != "cpu":
+            raise ValueError("TinyVLA proxy uses cpu; the actual TinyVLA worker uses cuda.")
+        cfg = TinyVLAConfig(workspace=str(ROOT / "externals/TinyVLA"), model_path=str(checkpoint),
+                            inference_python=args.tiny_python or "", seed=args.seed)
+        policy = make_proxy(cfg)
+        preprocessor, _ = make_pre_post_processors(policy_cfg=cfg)
+        raw = observation_batch(row, rename)
+    else:
+        cfg = PreTrainedConfig.from_pretrained(args.checkpoint)
+        if cfg.type != args.policy:
+            raise ValueError(f"Selected {args.policy}, but checkpoint declares {cfg.type}.")
+        if args.device:
+            cfg.device = args.device
+        cfg.pretrained_path = args.checkpoint
+        expected_outputs = dict(cfg.output_features or {})
+        policy = make_policy(cfg=cfg, ds_meta=data.meta, rename_map=rename)
+        if expected_outputs and expected_outputs != cfg.output_features:
+            raise ValueError("Dataset action features do not match the checkpoint. Select a compatible dataset.")
+        overrides = {"device_processor": {"device": str(cfg.device)}}
+        if rename:
+            overrides["rename_observations_processor"] = {"rename_map": rename}
+        preprocessor, _ = make_pre_post_processors(policy_cfg=cfg, pretrained_path=args.checkpoint,
+            preprocessor_overrides=overrides, dataset_stats=data.meta.stats, dataset_meta=data.meta)
+    policy.eval()
+    holder = {}
+    def prepare():
+        # Reload a clean input and reset any per-episode state outside the clock.
+        from copy import deepcopy
+        policy.reset()
+        reset = getattr(preprocessor, "reset", None)
+        if reset:
+            reset()
+        holder["batch"] = preprocessor(deepcopy(raw))
+
+    def infer():
+        ctx = torch.autocast(device_type=torch.device(cfg.device).type) if cfg.use_amp else nullcontext()
+        with torch.no_grad(), ctx:
+            return predict_once(args.policy, policy, holder["batch"])
+
+    return SimpleNamespace(policy=policy, prepare=prepare, infer=infer, holder=holder, cfg=cfg, rename=rename)
+
+
+def profile(args):
+    import torch
+    from inference_profile_catalog import component_for, extra_parameter_roots, prediction_unit, process_boundary
+    from inference_profile_metrics import measure_inference
+    runtime = prepare_profile(args)
+    policy, cfg = runtime.policy, runtime.cfg
+    external = process_boundary(args.policy) == "external_worker"
+    try:
+        result = measure_inference(policy, runtime.infer, lambda name: component_for(args.policy, name),
+                                   prepare=runtime.prepare, extra_roots=lambda: extra_parameter_roots(args.policy, policy),
+                                   warmups=args.warmups, repeats=args.repeats, device=cfg.device,
+                                   trace_supported=not external,
+                                   trace_reason="Weights execute in a separate worker." if external else None)
+        if args.policy == "tinyvla":
+            from inference_profile_tiny import worker_parameters
+            runtime.prepare()
+            result["parameters"] = worker_parameters(policy, runtime.holder["batch"])
+            result["timing"]["sampling"] = "Same observation; external worker advances its own random generator."
+    finally:
+        close = getattr(policy, "close", None)
+        if callable(close):
+            close()
+    result.update({"policy": args.policy, "checkpoint": args.checkpoint, "dataset": args.dataset,
+                   "dataset_root": str(args.dataset_root) if args.dataset_root else None,
+                   "dataset_episode": args.episode, "dataset_frame": args.frame, "batch_size": 1, "seed": args.seed,
+                   "device": str(cfg.device), "torch_version": str(torch.__version__),
+                   "lerobot_version": version("lerobot"), "unit": prediction_unit(args.policy),
+                   "input_scope": "one recorded observation, fresh episode, preprocessing outside timer",
+                   "rename_map": runtime.rename})
+    if args.policy == "smolvla":
+        core = policy.model.vlm_with_expert
+        result["layers"] = {"text": len(core.get_vlm_model().text_model.layers), "action_expert": len(core.lm_expert.layers)}
+    if external:
+        result["timing_scope"] = "Proxy request through completed worker response including transport"
+    return result
+
+
+def format_report(result):
+    t = result["timing"]
+    p = result["parameters"]
+    def fmt(n):
+        return f"{n:,}" if isinstance(n, int) else "미측정"
+    rows = ["추론 프로파일 검사", f"{result['policy']} · {result['checkpoint']}",
+            f"관측 {result['dataset']} · 에피소드 {result.get('dataset_episode')} · 프레임 {result['dataset_frame']}",
+            f"측정 단위 {result['unit']} · 배치 {result['batch_size']} · 장치 {result['device']}",
+            f"평균 {t['mean_ms']:.3f} ms · 중앙값 {t['median_ms']:.3f} ms · 95백분위 {t['p95_ms']:.3f} ms",
+            f"반복 {t['repeats']}회 · 워밍업 {t['warmups']}회",
+            "고유 파라미터 (모듈 | 보유 | 추론 참여)"]
+    for name, counts in p["modules"].items():
+        rows.append(f"  {name} | {fmt(counts['resident'])} | {fmt(counts['used'])}")
+    rows.append(f"  전체 | {fmt(p['total']['resident'])} | {fmt(p['total']['used'])}")
+    rows.append("한 번의 추론에서 연산에 참여한 가중치 텐서의 전체 원소 수입니다. 공유·반복 사용은 한 번만 셉니다.")
+    if result.get("layers"):
+        rows.append(f"텍스트 층 {result['layers']['text']}개 · 행동 예측 층 {result['layers']['action_expert']}개")
+    if p.get("reason"):
+        rows.append(p["reason"])
+    if result.get("timing_scope"):
+        rows.append(result["timing_scope"])
+    return "\n".join(rows)
+
+
+def main():
+    print("PROFILE_RESULT " + json.dumps(profile(parser().parse_args()), ensure_ascii=False, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

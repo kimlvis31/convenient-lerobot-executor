@@ -143,3 +143,7 @@ For development smoke tests, point `CONVLEX_RUNTIME_CACHE` and job outputs to de
 ## Integration verification
 
 See the [27-policy audit matrix](tests/reports/model-audit-2026-11-23.md) for verified options, actual short training/evaluation/resume results, hardware/access limits and cleanup. These are functional integration checks, not policy-performance results. Original LeRobot/model source files are preserved; executor child-process compatibility hooks can adjust loading, device placement and evaluation helpers during execution.
+
+## Inference profiling
+
+Choose **추론 프로파일 검사** with an installed Conda environment. Profile a checkpoint and recorded observation without starting training or a simulator. See [usage](README.ko.md#추론-프로파일-검사) and [policy coverage](INFERENCE_PROFILE.md).

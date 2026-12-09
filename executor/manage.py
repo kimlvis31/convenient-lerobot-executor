@@ -1109,6 +1109,68 @@ def choose_evaluation_environment(environments, preferred, model, tiny):
     return kind, target
 
 
+def inference_profile_menu(inventory, root, conda, env_map, native_env, environments, history, display):
+    from inference_profile_catalog import POLICY_NAMES
+    from process_lifecycle import owned_process
+
+    def settings():
+        model = choose("프로파일 대상 정책", [(name, name) for name in sorted(POLICY_NAMES)], default=None)
+        checkpoint = choose_model(inventory, model)
+        preferred = native_env if model == "tinyvla" else env_map.get(model, native_env)
+        env = select_path("기존 정책 Conda 환경", [(name, name) for name in
+                          sorted(environments.names, key=lambda n: (n != preferred, n))],
+                          default=preferred, convert=lambda name: name)
+        dataset = native_dataset(inventory)
+        metadata = Path(dataset["dataset_root"]) / "selection.json"
+        selected = read_json(metadata) if dataset["dataset_root"] and metadata.is_file() else {}
+        saved = (selected or {}).get("train_episodes", [])
+        default_episode = str(saved[0]) if len(saved) == 1 else None
+        episode = ask("데이터셋 에피소드 번호 (생략하면 전체 데이터 기준)", default_episode, optional=True)
+        if episode and (not episode.isdecimal()):
+            raise ValueError("에피소드 번호는 0 이상의 정수여야 합니다.")
+        frame = number("관측 프레임 번호 (0부터 시작)", 0, minimum=0)
+        device = ask("정책 장치 (생략하면 체크포인트 설정)", optional=True)
+        rename = ask("관측 키 매핑 (선택 사항, 예: {\"observation.image\":\"observation.images.camera1\"})",
+                     optional=True)
+        warmups = number("워밍업 횟수", 3, minimum=0)
+        repeats = number("측정 횟수", 10)
+        worker = ["python", "-B", str(Path(__file__).with_name("inference_profile.py")),
+                  "--policy", model, "--checkpoint", checkpoint, "--dataset", dataset["dataset"],
+                  "--frame", str(frame), "--warmups", str(warmups), "--repeats", str(repeats)]
+        if dataset["dataset_root"]:
+            worker.extend(["--dataset-root", dataset["dataset_root"]])
+        if episode:
+            worker.extend(["--episode", episode])
+        if device:
+            worker.extend(["--device", device])
+        if rename:
+            worker.extend(["--rename-map", rename])
+        if model == "tinyvla":
+            tiny_python = ask("TinyVLA 추론 환경의 Python 경로 (자동 검색은 Enter)", optional=True)
+            if tiny_python:
+                worker.extend(["--tiny-python", tiny_python])
+        return conda_command(conda, env, worker)
+
+    command = history.run(settings)
+    print("체크포인트와 관측을 준비하는 중입니다.", flush=True)
+    result, tail = None, []
+    with owned_process(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       text=True, encoding="utf-8", errors="replace") as child:
+        for line in child.stdout:
+            if line.startswith("PROFILE_RESULT "):
+                result = json.loads(line.removeprefix("PROFILE_RESULT "))
+            elif line.strip():
+                tail = [*tail[-8:], line.rstrip()]
+                print(line.rstrip(), flush=True)
+        code = child.wait()
+    if code or result is None:
+        display.notice("추론 프로파일 검사 실패\n" + "\n".join(tail))
+        return
+    from inference_profile import format_report
+    display.notice(format_report(result))
+
+
+
 def show_inventory(display, inventory, environments):
     display.clear(start=0)
     section("Status")
@@ -1141,6 +1203,8 @@ def wizard(adapters, inventory, root, conda=None, native_env="lerobot", *,
             if allow_changes:
                 actions.extend((("evaluation", "Delete all evaluation results"),
                                 ("training", "Delete all training results")))
+            if conda and allow_changes:
+                actions.append(("profile", "추론 프로파일 검사"))
             actions.append(("quit", "Exit"))
             action = choose("What Would You Like to Do?", actions, blank_before=False)
             if action == "quit":
@@ -1148,6 +1212,9 @@ def wizard(adapters, inventory, root, conda=None, native_env="lerobot", *,
 
             history = QuestionHistory(display)
             try:
+                if action == "profile":
+                    inference_profile_menu(inventory, root, conda, mapping, native_env, environments, history, display)
+                    continue
                 if action == "new":
                     policies = environments.policy_names()
 
