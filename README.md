@@ -150,9 +150,18 @@ See [Register a custom LeRobot policy](CUSTOM_POLICIES.md) for installing a trus
 
 ## Model Profiling
 
-Choose **Model Profiling** and select a mode under **Profiling Setup**. Both modes run inference on a recorded observation without starting training or a simulator.
+Choose **Model Profiling** → **Policy to Profile** → a local checkpoint or cached snapshot → **Profiling Input**. The manager selects an installed compatible Conda environment and runs offline. It keeps the checkpoint's policy options and device. No training or simulator starts.
 
-- **Use Automatic Defaults** (Enter) asks for a policy and a local checkpoint or cached snapshot. Custom policies can also prompt for declared choices. The manager checks the checkpoint inputs against the configured local sample or the local LIBERO example and selects an installed Conda environment that supports the policy. It shows the selected inputs and runs offline on the selected frame (frame 0 for the bundled example) with the checkpoint device, batch size 1, seed 0, 3 warmups and 10 timed runs.
-- **Use Custom Settings** lets you choose the runtime environment, observation dataset, episode, frame, device, observation mapping and run counts. TinyVLA also supports a separate worker interpreter.
+- **Dummy Input** (Enter) creates one fixed observation from the policy's input shapes. It uses black images, zero state and environment values, and a fixed task string. No dataset is needed. The model still needs its weights, processors and any required cached dependencies.
+- **Recorded Dataset** uses a compatible local observation. The manager checks the policy's configured sample, the pinned LIBERO example and other local datasets in that order. If no compatible recording is found, return to the menu or explicitly choose **Use Dummy Input**.
 
-If automatic selection fails, the manager explains why. Press Enter to return to the main menu or choose **Use Custom Settings** to keep your policy and checkpoint. See [usage](README.ko.md#model-profiling) and [policy coverage](INFERENCE_PROFILE.md).
+The report identifies the input and prediction unit. Timing covers a fresh prediction at batch size 1, with seed 0, 3 warmups and 10 timed runs. Used parameter counts describe the path taken by this input. Input-dependent routing can change both counts and latency. Keep the same observation and device across comparisons.
+
+For direct use in the policy environment, omit `--dataset` for dummy input or supply a specific recording for repeatable comparisons.
+
+```bash
+python -B executor/inference_profile.py --policy smolvla --checkpoint /path/to/pretrained_model
+python -B executor/inference_profile.py --policy smolvla --checkpoint /path/to/pretrained_model --dataset lerobot/libero --dataset-root /path/to/local_dataset --episode 886 --frame 0
+```
+
+See [policy coverage and interpretation](INFERENCE_PROFILE.md) and [custom policy setup](CUSTOM_POLICIES.md).

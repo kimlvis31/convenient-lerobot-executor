@@ -27,8 +27,14 @@ def main():
     elif args.scope == "profile":
         suite = loader.loadTestsFromName("tests.test_inference_profile")
     else:
-        if not all((args.policy, args.checkpoint, args.dataset, args.dataset_root)):
-            parser.error("live needs --policy, --checkpoint, --dataset and --dataset-root")
+        if not args.policy or not args.checkpoint:
+            parser.error("live needs --policy and --checkpoint")
+        if bool(args.dataset) != bool(args.dataset_root):
+            parser.error("recorded live checks need both --dataset and --dataset-root")
+        if not args.dataset and (args.episode is not None or args.frame != 0):
+            parser.error("episode and frame selection require a recorded dataset")
+        for variable in ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE", "TRANSFORMERS_OFFLINE"):
+            os.environ[variable] = "1"
         import json
         os.environ["CONVLEX_LIVE_PROFILE_TEST"] = json.dumps(vars(args))
         suite = loader.loadTestsFromName("tests.test_inference_profile_live")

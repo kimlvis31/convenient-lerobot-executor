@@ -275,10 +275,10 @@ class ProfileDefaultsTests(unittest.TestCase):
         self.supported.clear()
         self.assert_unavailable()
 
-    def test_ambiguous_environment_or_wrong_policy_cannot_start_automatically(self):
+    def test_environment_fallback_is_stable_and_wrong_policy_is_rejected(self):
         self.envs.names.add("third")
         self.supported = {"other", "third"}
-        self.assert_unavailable()
+        self.assertEqual(self.resolve()[0], "other")
         self.supported = {"robot"}
         self.files[self.checkpoint / "config.json"]["type"] = "act"
         self.assert_unavailable()
@@ -296,6 +296,33 @@ class ProfileDefaultsTests(unittest.TestCase):
                 if key == "observation.state":
                     self.recorded[key]["shape"] = [8]
 
+    def test_recorded_inventory_fallback_respects_split_or_uses_first_row(self):
+        from unittest.mock import patch
+
+        data = ROOT / "other/recording"
+        info = {"repo_id": "lab/recording", "features": self.recorded}
+        self.files[data / "meta/info.json"] = info
+        self.files.pop(self.data / "selection.json")
+        with patch.object(Path, "rglob", return_value=[data / "data/frame.parquet"]), \
+                patch.object(Path, "is_file", autospec=True, side_effect=lambda path: path in self.files):
+            for split, expected in [(None, None), ({"train_episodes": [0, 3]}, 0),
+                                    ({"train_episodes": [12]}, 12)]:
+                if split:
+                    self.files[data / "selection.json"] = split
+                with self.subTest(split=split):
+                    env, sample, reason = self.defaults.resolve_profile_defaults(
+                        "smolvla", str(self.checkpoint), ROOT, self.envs, "robot", datasets=[(data, info)])
+                    self.assertIsNone(reason)
+                    self.assertEqual((env, sample["dataset"], sample["episode"], sample["frame"]),
+                                     ("robot", "lab/recording", expected, 0))
+
+    def test_tinyvla_requires_a_working_bridge_environment(self):
+        self.envs.catalog = lambda name: {"tinyvla_bridge": name == "other"}
+        self.assertEqual(self.defaults.resolve_profile_environment(self.envs, "robot", "tinyvla"), "other")
+        self.envs.catalog = lambda name: {"tinyvla_bridge": True, "runtime_issue": "Bridge cannot load"}
+        with self.assertRaisesRegex(ValueError, "Bridge cannot load"):
+            self.defaults.resolve_profile_environment(self.envs, "robot", "tinyvla")
+
     def test_unverified_selection_or_missing_asset_is_not_used(self):
         selection = self.files[self.data / "selection.json"]
         self.files[self.data / "selection.json"] = dict(selection, dataset_revision="unverified")
@@ -306,34 +333,50 @@ class ProfileDefaultsTests(unittest.TestCase):
 
 
 class ProfileMenuAndWorkerTests(unittest.TestCase):
-    def _automatic_menu(self, resolution, *after_checkpoint, plugin=None):
+    def _profile_menu(self, *answers, plugin=None, recorded=None, available=True, report=None):
         from contextlib import nullcontext, redirect_stdout
         from io import StringIO
         from types import SimpleNamespace
         from unittest.mock import patch
+        import json
+        import manage
         from inference_profile_catalog import POLICY_NAMES
         from inventory import Inventory
-        import manage
 
-        envs = SimpleNamespace(names={"robot", "fallback"}, catalog=lambda _: plugin or {},
-                               custom_policy_names=lambda: {"lab_policy"} if plugin else set())
         model = "lab_policy" if plugin else "smolvla"
+        catalog = plugin or {"policies": {model: True}}
+        envs = SimpleNamespace(names={"robot", "fallback"},
+                               catalog=lambda name: catalog if available and name == "fallback" else {},
+                               custom_policy_names=lambda: {"lab_policy"} if plugin else set())
         row = len(POLICY_NAMES) + 1 if plugin else sorted(POLICY_NAMES).index(model) + 1
-        answers = ("5", "", str(row), "local/checkpoint", *after_checkpoint, "6")
-        child = SimpleNamespace(stdout=StringIO("No inference in menu tests\n"), wait=lambda: 1)
+        responses = ("5", str(row), "local/checkpoint", *answers, "6")
+        line = "PROFILE_RESULT " + json.dumps(report) if report else "Native error: camera missing"
+        child = SimpleNamespace(stdout=StringIO(line + "\n"), wait=lambda: 0 if report else 1)
         menu = StringIO()
-        with patch("sys.stdin", StringIO("\n".join(answers) + "\n")), redirect_stdout(menu), \
-                patch("inference_profile_defaults.resolve_profile_defaults", return_value=resolution) as resolve, \
+        with patch("sys.stdin", StringIO("\n".join(responses) + "\n")), redirect_stdout(menu), \
+                patch("inference_profile_defaults.resolve_recorded_sample", return_value=recorded) as resolve, \
                 patch("process_lifecycle.owned_process", return_value=nullcontext(child)) as launch:
             self.assertIsNone(manage.wizard({}, Inventory(), ROOT, conda="conda", native_env="robot",
                                             environment_session=envs))
-        resolve.assert_called_once_with(model, "local/checkpoint", ROOT, envs, "robot")
+        if recorded is None:
+            resolve.assert_not_called()
+        else:
+            resolve.assert_called_once_with(model, "local/checkpoint", ROOT, datasets=[])
         output = menu.getvalue()
-        self.assertLess(output.index("Profiling Setup"), output.index("Policy to Profile"))
-        self.assertIn("1. Use Automatic Defaults [Default]", output)
-        self.assertIn("2. Use Custom Settings", output)
-        self.assertNotIn("Training Dataset:", output)
+        self.assertLess(output.index("Policy to Profile"), output.index("Model Path or Repository Name"))
+        self.assertLess(output.index("Model Path or Repository Name"), output.index("Profiling Input"))
+        self.assertIn("1. Dummy Input [Default]", output)
+        self.assertIn("2. Recorded Dataset", output)
+        for prompt in ("Profiling Setup", "Use Custom Settings", "Use a Dataset Repository",
+                       "Training Dataset:", "Warmup Runs [Default:", "Inference Device (", "Layer Skip Scheme"):
+            self.assertNotIn(prompt, output)
         self.assertNotRegex(output, r"[\uac00-\ud7a3]")
+        if launch.called:
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.kwargs["cwd"], ROOT)
+            for key in ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE", "TRANSFORMERS_OFFLINE"):
+                self.assertEqual(launch.call_args.kwargs["env"][key], "1")
+            self.assertNotIn("--policy-options", launch.call_args.args[0])
         return launch, output
 
     def _plugin_catalog(self):
@@ -344,23 +387,12 @@ class ProfileMenuAndWorkerTests(unittest.TestCase):
         return {"custom_policies": ["lab_policy"], "policies": {"lab_policy": True},
                 "policy_fields": {"lab_policy": ["layer_skip_scheme"]}}
 
-    def test_external_policy_automatic_profile_prompts_only_for_declared_overrides(self):
-        import json
-        catalog = self._plugin_catalog()
-        data = {"dataset": "lab/data", "dataset_root": str(ROOT / "data"), "episode": 1,
-                "frame": 0, "basis": "Local sample"}
-        for answer in ("", "3"):
-            with self.subTest(answer=answer):
-                launch, output = self._automatic_menu(("robot", data, None), answer, plugin=catalog)
-                command = launch.call_args.args[0]
-                self.assertIn("lab_policy [Custom Policy]", output)
-                self.assertIn("Layer Skip Scheme", output)
-                self.assertNotIn("Use a Dataset Repository", output)
-                if answer:
-                    self.assertEqual(json.loads(command[command.index("--policy-options") + 1]),
-                                     {"layer_skip_scheme": "alternate"})
-                else:
-                    self.assertNotIn("--policy-options", command)
+    def test_external_profile_keeps_checkpoint_options_even_with_multiple_choices(self):
+        launch, output = self._profile_menu("", plugin=self._plugin_catalog())
+        self.assertIn("lab_policy [Custom Policy]", output)
+        command = launch.call_args.args[0]
+        self.assertEqual(command[command.index("--policy") + 1], "lab_policy")
+        self.assertNotIn("--dataset", command)
 
     def test_external_policy_choices_reach_native_commands_without_losing_extra_flags(self):
         from contextlib import redirect_stdout
@@ -400,88 +432,58 @@ class ProfileMenuAndWorkerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "layer_skip_scheme"):
                 manage.custom_extra_flags("lab_policy", catalog, options)
 
-    def test_automatic_profile_uses_recorded_frame_and_offline_worker_after_checkpoint(self):
+    def test_dummy_is_default_and_uses_a_compatible_environment_without_data(self):
         from inference_profile import parser
-
-        root = ROOT / "datasets/example/libero"
-        data = {"dataset": "lerobot/libero", "dataset_root": str(root), "episode": 886,
-                "frame": 0, "basis": "Local example"}
-        launch, output = self._automatic_menu(("fallback", data, None))
-        launch.assert_called_once()
+        launch, output = self._profile_menu("")
         command = launch.call_args.args[0]
         self.assertEqual(command[:5], ["conda", "run", "--no-capture-output", "-n", "fallback"])
         worker = command.index(str(ROOT / "executor/inference_profile.py"))
         args = parser().parse_args(command[worker + 1:])
-        self.assertEqual((args.policy, args.checkpoint, args.dataset, args.dataset_root, args.episode,
-                          args.frame, args.warmups, args.repeats, args.device),
-                         ("smolvla", "local/checkpoint", "lerobot/libero", root, 886, 0, 3, 10, None))
-        for variable in ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE", "TRANSFORMERS_OFFLINE"):
-            self.assertEqual(launch.call_args.kwargs["env"][variable], "1")
-        for label in ("Use a Dataset Repository", "Enter a Path Manually", "Warmup Runs [Default:"):
-            self.assertNotIn(label, output)
+        self.assertEqual((args.policy, args.checkpoint, args.warmups, args.repeats, args.device),
+                         ("smolvla", "local/checkpoint", 3, 10, None))
+        for flag in ("--dataset", "--dataset-root", "--episode", "--frame", "--rename-map", "--device"):
+            self.assertNotIn(flag, command)
+        self.assertIn("Model Profiling Failed", output)
+        self.assertIn("Native error: camera missing", output)
 
-    def test_incompatible_automatic_profile_returns_without_launching_by_default(self):
-        reason = "The recorded cameras do not match the checkpoint."
-        launch, output = self._automatic_menu((None, None, reason), "")
-        self.assertIn(reason, output)
-        launch.assert_not_called()
-
-    def test_explicit_fallback_reuses_selected_checkpoint_for_custom_settings(self):
+    def test_recorded_mode_forwards_resolved_sample_and_displays_profile(self):
         from inference_profile import parser
-
-        launch, output = self._automatic_menu((None, None, "Unknown schema"), "2", "1", "1",
-                                               "other/data", "17", "5", "cpu", "", "2", "9")
-        launch.assert_called_once()
+        root = ROOT / "datasets/example/libero"
+        sample = {"dataset": "lerobot/libero", "dataset_root": str(root),
+                  "episode": 886, "frame": 7, "basis": "Local sample"}
+        report = {"policy": "smolvla", "checkpoint": "local/checkpoint", "dataset": "lerobot/libero",
+                  "dataset_episode": 886, "dataset_frame": 7, "unit": "chunk", "device": "cpu",
+                  "input_mode": "recorded", "input_scope": "Recorded observation", "input_shapes": {},
+                  "batch_size": 1, "timing": {"mean_ms": 2.5, "median_ms": 2.4, "p95_ms": 3,
+                                               "warmups": 3, "repeats": 10},
+                  "parameters": {"modules": {"vision": {"resident": 8, "used": 4}},
+                                 "total": {"resident": 8, "used": 4}}}
+        launch, output = self._profile_menu("2", recorded=(sample, None), report=report)
         command = launch.call_args.args[0]
         worker = command.index(str(ROOT / "executor/inference_profile.py"))
         args = parser().parse_args(command[worker + 1:])
-        self.assertEqual((args.checkpoint, args.dataset, args.episode, args.frame, args.repeats),
-                         ("local/checkpoint", "other/data", 17, 5, 9))
-        self.assertIn("Observation Dataset", output)
+        self.assertEqual((args.dataset, args.dataset_root, args.episode, args.frame),
+                         ("lerobot/libero", root, 886, 7))
+        self.assertIn("Mean 2.500", output)
+        self.assertIn("Total | 8 | 4", output)
 
+    def test_missing_recording_never_silently_switches_to_dummy(self):
+        unavailable = (None, "No compatible recording")
+        launch, output = self._profile_menu("2", "", recorded=unavailable)
+        self.assertIn("Recorded Dataset Unavailable", output)
+        self.assertIn("No compatible recording", output)
+        launch.assert_not_called()
+        launch, output = self._profile_menu("2", "2", recorded=unavailable)
+        self.assertIn("Use Dummy Input", output)
+        self.assertNotIn("--dataset", launch.call_args.args[0])
 
-    def test_interactive_profile_runs_in_chosen_env_with_genuine_dataset_selection(self):
-        from contextlib import nullcontext, redirect_stdout
-        from io import StringIO
-        from types import SimpleNamespace
-        from unittest.mock import patch
-        import json
-        import manage
-        from inventory import Inventory
-        from inference_profile_catalog import POLICY_NAMES
-        from inference_profile import parser
-
-        row = sorted(POLICY_NAMES).index("smolvla") + 1
-        report = {"policy": "smolvla", "checkpoint": "local/checkpoint", "dataset": "local/data",
-                  "dataset_episode": 886, "dataset_frame": 7, "unit": "chunk", "device": "cpu",
-                  "batch_size": 1, "timing": {"mean_ms": 2.5, "median_ms": 2.4, "p95_ms": 3,
-                                               "warmups": 1, "repeats": 4},
-                  "parameters": {"modules": {"vision": {"resident": 8, "used": 4}},
-                                 "total": {"resident": 8, "used": 4}}}
-        envs = SimpleNamespace(names={"robot"}, catalog=lambda _: {}, custom_policy_names=set)
-        answers = ("5", "2", str(row), "local/checkpoint", "1", "1", "local/data", "886", "7",
-                   "cpu", "", "1", "4", "6")
-        for code, line in [(0, "PROFILE_RESULT " + json.dumps(report)), (1, "Native error: camera missing")]:
-            with self.subTest(code=code):
-                child = SimpleNamespace(stdout=StringIO(line + "\n"), wait=lambda: code)
-                menu = StringIO()
-                with patch("sys.stdin", StringIO("\n".join(answers) + "\n")), redirect_stdout(menu),                      patch("process_lifecycle.owned_process", return_value=nullcontext(child)) as launch:
-                    result = manage.wizard({}, Inventory(), ROOT, conda="conda", native_env="robot",
-                                           environment_session=envs)
-                self.assertIsNone(result)
-                command = launch.call_args.args[0]
-                self.assertEqual(command[:5], ["conda", "run", "--no-capture-output", "-n", "robot"])
-                worker_index = command.index(str(ROOT / "executor" / "inference_profile.py"))
-                args = parser().parse_args(command[worker_index + 1:])
-                self.assertEqual((args.policy, args.checkpoint, args.dataset, args.episode, args.frame,
-                                  args.warmups, args.repeats, args.device),
-                                 ("smolvla", "local/checkpoint", "local/data", 886, 7, 1, 4, "cpu"))
-                self.assertEqual(launch.call_args.kwargs["cwd"], ROOT)
-                if code:
-                    self.assertIn("Model Profiling Failed\nNative error: camera missing", menu.getvalue())
-                else:
-                    self.assertIn("Mean 2.500", menu.getvalue())
-                    self.assertIn("Total | 8 | 4", menu.getvalue())
+    def test_missing_runtime_explains_failure_without_manual_setup(self):
+        for answer in ("", "2"):
+            with self.subTest(answer=answer):
+                launch, output = self._profile_menu(answer, available=False)
+                self.assertIn("No installed Conda environment", output)
+                self.assertNotIn("Use Dummy Input", output)
+                launch.assert_not_called()
 
     def test_profile_worker_compiles_actual_tinyvla_loader_in_memory(self):
         import ast
@@ -688,7 +690,7 @@ class ExternalProfileTests(unittest.TestCase):
         sample = {"dataset": "local/demo", "dataset_root": str(ROOT / "mock-data"), "episode": 2, "frame": 3}
         config = {"type": "demo", "input_features": {"observation.state": {"type": "STATE", "shape": [8]}}}
         data = {"features": {"observation.state": {"dtype": "float32", "shape": [8]}}}
-        envs = SimpleNamespace(names={"robot"}, catalog=lambda _: {"policies": {"demo": True}})
+        envs = SimpleNamespace(names={"robot"}, catalog=lambda _: {"policies": {"demo": True}, "custom_policies": ["demo"]})
         with patch("inference_profile_defaults.descriptor_for", return_value={"sample": sample}), \
                 patch("inference_profile_defaults.metadata", side_effect=lambda p: config if p.name == "config.json" else data), \
                 patch("inference_profile_defaults.require"), \
@@ -708,3 +710,158 @@ class ExternalProfileTests(unittest.TestCase):
             self.assertIn("mismatch", resolve_profile_defaults("demo", "local", ROOT, envs, "robot")[2])
             files.return_value = []
             self.assertIn("recorded data", resolve_profile_defaults("demo", "local", ROOT, envs, "robot")[2])
+
+
+class SyntheticProfileTests(unittest.TestCase):
+    @staticmethod
+    def _feature(kind, shape):
+        from types import SimpleNamespace
+        return SimpleNamespace(type=SimpleNamespace(value=kind), shape=shape)
+
+    def _config(self):
+        from types import SimpleNamespace
+        return SimpleNamespace(type="act", device="cpu", use_amp=False, use_peft=False,
+                               pretrained_path="local", pretrained_revision="revision",
+                               input_features={"observation.state": self._feature("STATE", (6,)),
+                                               "observation.images.cam": self._feature("VISUAL", (3, 12, 14)),
+                                               "observation.environment_state": self._feature("ENV", (2,))},
+                               output_features={"action": self._feature("ACTION", (7,))})
+
+    def test_recorded_input_is_opt_in_and_dataset_flags_require_a_dataset(self):
+        from inference_profile import parser, prepare_profile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import sys
+
+        flags = ["--policy", "act", "--checkpoint", "local"]
+        self.assertIsNone(parser().parse_args(flags).dataset)
+        self.assertEqual(parser().parse_args(flags + ["--dataset", "org/recorded"]).dataset, "org/recorded")
+        with patch.dict(sys.modules, {"torch": SimpleNamespace(),
+                                      **self._runtime_modules(self._config())}):
+            for extra in (["--episode", "0"], ["--frame", "1"],
+                          ["--rename-map", '{"observation.a":"observation.b"}']):
+                with self.assertRaisesRegex(ValueError, "--dataset"):
+                    prepare_profile(parser().parse_args(flags + extra))
+
+    @staticmethod
+    def _runtime_modules(cfg):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        loader = Mock()
+        loader.from_pretrained.return_value = cfg
+        return {"lerobot.configs": SimpleNamespace(PreTrainedConfig=loader),
+                "lerobot.policies.factory": Mock(),
+                "lerobot.utils.import_utils": Mock(),
+                "lerobot.utils.random_utils": Mock()}
+
+    def test_native_loader_preserves_saved_shapes_and_adapter_loading(self):
+        from inference_profile import load_synthetic_policy
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import sys
+
+        cfg = self._config()
+        modules = self._runtime_modules(cfg)
+        factory = modules["lerobot.policies.factory"]
+        modules["lerobot.envs.configs"] = SimpleNamespace(HubEnvConfig=SimpleNamespace)
+        with patch.dict(sys.modules, modules):
+            policy = load_synthetic_policy(cfg)
+            factory.get_policy_class.assert_called_once_with("act")
+            factory.get_policy_class.return_value.from_pretrained.assert_called_once_with(
+                pretrained_name_or_path="local", config=cfg, revision="revision")
+            policy.to.assert_called_once_with("cpu")
+            cfg.use_peft = True
+            load_synthetic_policy(cfg)
+            kwargs = factory.make_policy.call_args.kwargs
+            self.assertNotIn("ds_meta", kwargs)
+            self.assertIs(kwargs["cfg"], cfg)
+            self.assertEqual(kwargs["env_cfg"].features, {**cfg.input_features, **cfg.output_features})
+            self.assertEqual(kwargs["env_cfg"].features_map["action"], "action")
+            def change_schema(**kwargs):
+                cfg.output_features["action"].shape = (2,)
+                return policy
+            factory.make_policy.side_effect = change_schema
+            with self.assertRaisesRegex(ValueError, "schema"):
+                load_synthetic_policy(cfg)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch unavailable")
+    def test_fixed_raw_batch_matches_saved_modalities_and_rejects_unknown_inputs(self):
+        from inference_profile import synthetic_batch
+        import torch
+
+        cfg = self._config()
+        before = torch.get_rng_state()
+        cfg.input_features["task"] = self._feature("LANGUAGE", ())
+        batch = synthetic_batch(cfg)
+        cfg.input_features.pop("task")
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+        self.assertNotIn("action", batch)
+        self.assertEqual(batch["task"], ["Pick up the object."])
+        for key, ft in cfg.input_features.items():
+            self.assertEqual(tuple(batch[key].shape), (1, *ft.shape))
+            self.assertEqual(batch[key].dtype, torch.float32)
+            self.assertTrue(batch[key].is_contiguous())
+            self.assertFalse(batch[key].any())
+        for kind, shape in (("VISUAL", (12, 10)), ("STATE", (0,)), ("LANGUAGE", (32,)),
+                            ("ACTION", (2,)), ("REWARD", (1,))):
+            cfg.input_features = {"observation.invalid": self._feature(kind, shape)}
+            with self.assertRaises(ValueError):
+                synthetic_batch(cfg)
+        cfg.input_features = {}
+        with self.assertRaises(ValueError):
+            synthetic_batch(cfg)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch unavailable")
+    def test_synthetic_profile_uses_native_processor_fresh_input_and_true_weight_trace(self):
+        from inference_profile import parser, profile, format_report
+        from unittest.mock import Mock, patch
+        import sys
+        import torch
+
+        class Fixture(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.encoder = torch.nn.Linear(6, 7, bias=False)
+                self.unused = torch.nn.Linear(1, 2, bias=False)
+                self.reset = Mock()
+            def predict_action_chunk(self, batch):
+                return self.encoder(batch["observation.state"])
+
+        cfg = self._config()
+        policy = Fixture()
+        modules = self._runtime_modules(cfg)
+        factory = modules["lerobot.policies.factory"]
+        factory.get_policy_class.return_value.from_pretrained.return_value = policy
+
+        def process(raw):
+            self.assertFalse(raw["observation.state"].any())
+            raw["observation.state"].add_(1)
+            return raw
+
+        processor = Mock(side_effect=process)
+        factory.make_pre_post_processors.return_value = processor, None
+        args = parser().parse_args(["--policy", "act", "--checkpoint", "local", "--warmups", "1", "--repeats", "2"])
+        with patch.dict(sys.modules, modules), patch("inference_profile.version", return_value="test"), \
+                patch("inference_profile.recorded_input", side_effect=AssertionError("unexpected dataset access")):
+            result = profile(args)
+        factory.make_pre_post_processors.assert_called_once_with(
+            policy_cfg=cfg, pretrained_path="local", preprocessor_overrides={"device_processor": {"device": "cpu"}})
+        self.assertEqual(policy.reset.call_count, 4)
+        self.assertEqual(processor.call_count, 4)
+        self.assertEqual(result["input_mode"], "synthetic")
+        self.assertIsNone(result["dataset"])
+        self.assertIsNone(result["dataset_frame"])
+        self.assertEqual(result["input_shapes"]["observation.images.cam"], [1, 3, 12, 14])
+        self.assertEqual(result["parameters"]["total"], {"resident": 44, "used": 42})
+        self.assertEqual(len(result["timing"]["samples_ms"]), 2)
+        self.assertIn("Dummy Input", format_report(result))
+        self.assertNotIn("Dataset None", format_report(result))
+        result.update(input_mode="recorded", dataset="org/data", dataset_episode=3, dataset_frame=7)
+        self.assertIn("Dataset org/data · Episode 3 · Frame 7", format_report(result))
+        with patch.dict(sys.modules, modules), patch.object(
+                policy, "predict_action_chunk", side_effect=RuntimeError("native failure")) as prediction:
+            with self.assertRaisesRegex(RuntimeError, "native failure") as caught:
+                profile(args)
+            prediction.assert_called_once()
+            self.assertIn("Loaded parameters: 44", caught.exception.__notes__[0])
+            self.assertIn("not measured", caught.exception.__notes__[0])

@@ -1,9 +1,11 @@
-"""Read-only defaults for profiling one recorded observation."""
+"""Resolve an installed policy runtime and optional recorded profiling input."""
 
 from pathlib import Path
+import re
 
 from adapters import require
 from custom_policies import descriptor_for
+from inference_profile_catalog import POLICY_NAMES
 from inventory import metadata
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "datasets/example"
@@ -11,21 +13,24 @@ _SMOLVLA_SNAPSHOT = ("models--HuggingFaceVLA--smolvla_libero", "snapshots",
                       "6721902bc4d61e50a3bfdb11dfb4cb626f05d102")
 
 
-def _environment(environments, preferred, model):
-    def supports(name):
+def resolve_profile_environment(environments, preferred, model):
+    """Use an installed runtime only, in deterministic order without provisioning."""
+    issues = []
+    for name in sorted(environments.names, key=lambda value: (value != preferred, value)):
         catalog = environments.catalog(name)
-        return (not catalog.get("runtime_issue") and not catalog.get("policy_issues", {}).get(model)
-                and catalog.get("policies", {}).get(model))
-
-    names = set(environments.names)
-    if preferred in names and supports(preferred):
-        return preferred
-    candidates = [name for name in sorted(names - {preferred}) if supports(name)]
-    if not candidates:
-        raise ValueError(f"No installed Conda environment reports support for {model}.")
-    if len(candidates) > 1:
-        raise ValueError(f"Multiple environments support {model}. Select one in custom settings.")
-    return candidates[0]
+        issue = catalog.get("runtime_issue") or catalog.get("policy_issues", {}).get(model)
+        if issue:
+            issues.append(f"{name}: {issue}")
+            continue
+        if model == "tinyvla":
+            if catalog.get("tinyvla_bridge"):
+                return name
+        elif catalog.get("policies", {}).get(model) and (
+                model in POLICY_NAMES or model in catalog.get("custom_policies", ())):
+            return name
+    target = "the TinyVLA bridge" if model == "tinyvla" else model
+    detail = " " + " | ".join(issues) if issues else ""
+    raise ValueError(f"No installed Conda environment reports support for {target}.{detail}")
 
 
 def _sample(root):
@@ -50,7 +55,7 @@ def _sample(root):
             "episode": episodes[0], "frame": 0}, features
 
 
-def _custom_sample(sample):
+def _local_sample(sample, inputs):
     sample = dict(sample)
     dataset = Path(sample["dataset_root"]).expanduser()
     sample["dataset_root"] = str(dataset)
@@ -64,10 +69,22 @@ def _custom_sample(sample):
     if recording is None:
         raise ValueError("The local sample has no recorded data files.")
     require(recording)
-    return sample, features
+    _check_inputs(inputs, features)
+    for key in inputs:
+        if features[key].get("dtype") == "video":
+            # The camera directory precedes the chunk in v3 and follows it in v2.
+            videos = dataset / "videos"
+            roots = [videos / key, *(chunk / key for chunk in videos.glob("chunk-*"))]
+            video = next((file for root in roots for file in root.rglob("*.mp4")), None)
+            if video is None:
+                raise ValueError(f"The local sample has no recorded video for {key}.")
+            require(video)
+    return sample
 
 
 def _check_inputs(inputs, features):
+    if not isinstance(features, dict):
+        raise ValueError("The dataset has no readable observation metadata.")
     if not isinstance(inputs, dict) or not inputs:
         raise ValueError("The checkpoint does not declare its observation inputs.")
     for key, spec in inputs.items():
@@ -95,25 +112,87 @@ def _check_inputs(inputs, features):
             raise ValueError(f"Input shape mismatch for {key}: checkpoint {spec.get('shape')}, example {shape}.")
 
 
-def resolve_profile_defaults(model, checkpoint, root, environments, preferred):
-    """Return (environment, sample, None) or an explanation for manual setup."""
-    if model == "tinyvla":
-        return None, None, "TinyVLA requires a separate worker whose runtime cannot be verified automatically."
+def _inventory_sample(datasets, excluded, inputs):
+    for path, info in sorted(datasets, key=lambda item: str(item[0])):
+        try:
+            if path.resolve() in excluded:
+                continue
+            _check_inputs(inputs, info.get("features") or {})
+            split = path / "selection.json"
+            selection = metadata(split) if split.is_file() else {}
+            episodes = selection.get("train_episodes")
+            if split.is_file() and (not isinstance(episodes, list) or not episodes
+                                    or type(episodes[0]) is not int or episodes[0] < 0):
+                continue
+            name = re.sub(r"[^a-zA-Z0-9]+", "-", path.name).strip("-")[:80].rstrip("-") or "dataset"
+            repo = selection.get("dataset_repo") or info.get("repo_id") or f"local/{name}"
+            if not isinstance(repo, str) or not repo.strip():
+                continue
+            sample = _local_sample({"dataset": repo, "dataset_root": str(path),
+                                    "episode": episodes[0] if episodes else None, "frame": 0}, inputs)
+        except (OSError, ValueError):
+            continue
+        return sample
+    return None
+
+
+def _recorded_sample(model, root, inputs, datasets):
+    custom = descriptor_for(model).get("sample")
+    warning = ""
+    excluded = {(Path(root) / "datasets/example/libero").resolve()}
+    if custom:
+        excluded.add(Path(custom["dataset_root"]).expanduser().resolve())
+        try:
+            sample = _local_sample(custom, inputs)
+            sample["basis"] = "Matching local sample from the policy descriptor"
+            return sample
+        except (OSError, ValueError) as exc:
+            warning = f"Configured sample unavailable ({exc}). "
+    try:
+        sample, features = _sample(root)
+        _check_inputs(inputs, features)
+    except (OSError, ValueError) as exc:
+        other = _inventory_sample(datasets, excluded, inputs)
+        if other:
+            other["basis"] = warning + "Matching local inventory dataset"
+            return other
+        raise ValueError(f"{warning}LIBERO example unavailable ({exc}). No other compatible local dataset.") from exc
+    sample["basis"] = warning + "Matching recorded LIBERO example"
+    return sample
+
+
+def resolve_recorded_sample(model, checkpoint, root, *, datasets=()):
+    """Resolve a compatible real observation without substituting generated data."""
     path = Path(checkpoint).expanduser()
     config = metadata(path / "config.json")
     if not config:
-        return None, None, "Select a local checkpoint or cached snapshot with a readable config.json."
-    if config.get("type") != model:
-        return None, None, f"The local checkpoint does not declare the selected policy ({model})."
-    try:
-        custom = descriptor_for(model).get("sample")
-        sample, features = _custom_sample(custom) if custom else _sample(root)
-        _check_inputs(config.get("input_features"), features)
-        environment = _environment(environments, preferred, model)
-    except (OSError, ValueError) as exc:
-        return None, None, str(exc)
-    if model == "smolvla" and path.parts[-3:] == _SMOLVLA_SNAPSHOT:
-        sample["basis"] = "Previously profiled SmolVLA snapshot and LIBERO sample"
+        return None, "Select a local checkpoint or cached snapshot with a readable config.json."
+    if model == "tinyvla":
+        if config.get("model_type") != "llava_pythia" and not (path / "action_head.safetensors").is_file():
+            return None, "The selected checkpoint does not identify a TinyVLA model."
+        # The bundled TinyVLA bridge defines its own inputs outside the saved LLaVA config.
+        inputs = {"observation.images.image": {"type": "VISUAL", "shape": [3, 256, 256]},
+                  "observation.images.image2": {"type": "VISUAL", "shape": [3, 256, 256]},
+                  "observation.state": {"type": "STATE", "shape": [8]}}
+    elif config.get("type") != model:
+        return None, f"The local checkpoint does not declare the selected policy ({model})."
     else:
-        sample["basis"] = "Checkpoint input names, types and shapes match the recorded sample"
-    return environment, sample, None
+        inputs = config.get("input_features")
+    try:
+        sample = _recorded_sample(model, root, inputs, datasets)
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+    if (model == "smolvla" and path.parts[-3:] == _SMOLVLA_SNAPSHOT
+            and sample["dataset_root"] == str(Path(root) / "datasets/example/libero")):
+        sample["basis"] = "Previously profiled SmolVLA snapshot and LIBERO sample"
+    return sample, None
+
+
+def resolve_profile_defaults(model, checkpoint, root, environments, preferred, *, datasets=()):
+    """Compatibility wrapper for callers requesting both runtime and recording."""
+    try:
+        environment = resolve_profile_environment(environments, preferred, model)
+    except ValueError as exc:
+        return None, None, str(exc)
+    sample, reason = resolve_recorded_sample(model, checkpoint, root, datasets=datasets)
+    return (None, None, reason) if reason else (environment, sample, None)

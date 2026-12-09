@@ -1,4 +1,4 @@
-"""Profile the native policy in its own environment using one recorded observation."""
+"""Profile a native policy with a fixed dummy input or a recorded observation."""
 import argparse
 from contextlib import nullcontext
 from importlib.metadata import version
@@ -12,7 +12,7 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--policy", required=True)
     p.add_argument("--checkpoint", required=True)
-    p.add_argument("--dataset", required=True, help="LeRobot dataset repository ID")
+    p.add_argument("--dataset", help="LeRobot dataset repository ID. Omit for a fixed dummy input.")
     p.add_argument("--dataset-root", type=Path, help="Optional existing local dataset directory")
     p.add_argument("--episode", type=int, help="Restrict to one original LeRobot episode index")
     p.add_argument("--frame", type=int, default=0, help="Zero-based row in selected episode or full dataset")
@@ -44,6 +44,61 @@ def observation_batch(row, rename_map):
     if not any(key.startswith("observation.") for key in batch):
         raise ValueError("The selected frame contains no policy observations.")
     return batch
+
+
+def synthetic_batch(cfg):
+    """Make one raw observation. Native processors handle normalization, tokenization and device transfer."""
+    import torch
+
+    if not cfg.input_features:
+        raise ValueError("The checkpoint has no input features for dummy input.")
+    batch = {}
+    for key, feature in cfg.input_features.items():
+        kind = feature.type.value
+        if kind == "LANGUAGE" and key == "task":
+            continue  # Provide raw text below. Only the saved processor may produce tokens.
+        shape = feature.shape
+        if (not isinstance(shape, (list, tuple)) or not shape
+                or any(type(size) is not int or size <= 0 for size in shape)):
+            raise ValueError(f"Invalid dummy input shape for {key}: {shape!r}.")
+        if kind == "VISUAL" and len(shape) != 3:
+            raise ValueError(f"Expected a channel-first image for {key}, got {shape!r}.")
+        if kind not in ("VISUAL", "STATE", "ENV") or not key.startswith("observation."):
+            raise ValueError(f"Cannot synthesize {key} ({kind}). Use a compatible recorded dataset.")
+        batch[key] = torch.zeros((1, *shape), dtype=torch.float32)
+    if not batch:
+        raise ValueError("Dummy profiling requires at least one sensor observation.")
+    batch["task"] = ["Pick up the object."]
+    robot_type = getattr(cfg, "robot_type", None)
+    if isinstance(robot_type, str) and robot_type:
+        batch["robot_type"] = [robot_type]
+    return batch
+
+
+def load_synthetic_policy(cfg):
+    """Load checkpoint weights without inferring policy dimensions from a dataset."""
+    from lerobot.policies.factory import get_policy_class, make_policy
+
+    if not cfg.input_features or not cfg.output_features:
+        raise ValueError("Dummy profiling requires saved input and output features.")
+    def schema():
+        return [{key: (feature.type, tuple(feature.shape)) for key, feature in features.items()}
+                for features in (cfg.input_features, cfg.output_features)]
+    expected = schema()
+    if cfg.use_peft:
+        # Native make_policy owns base model revision and adapter loading. No simulator is constructed.
+        from lerobot.envs.configs import HubEnvConfig
+        features = {**cfg.input_features, **cfg.output_features}
+        env_cfg = HubEnvConfig(features=features, features_map={key: key for key in features})
+        policy = load_native_policy(make_policy, cfg=cfg, env_cfg=env_cfg)
+    else:
+        policy = load_native_policy(get_policy_class(cfg.type).from_pretrained,
+                                    pretrained_name_or_path=cfg.pretrained_path, config=cfg,
+                                    revision=cfg.pretrained_revision)
+        policy.to(cfg.device)
+    if schema() != expected:
+        raise ValueError("The native loader changed the checkpoint feature schema. Profiling canceled.")
+    return policy
 
 
 def load_native_policy(make_policy, **kwargs):
@@ -153,12 +208,30 @@ def effective_policy_options(cfg, descriptor, requested):
     return effective
 
 
+def recorded_input(args, rename):
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    data = LeRobotDataset(args.dataset, root=args.dataset_root, episodes=[args.episode] if args.episode is not None else None)
+    if args.frame >= len(data):
+        raise ValueError(f"Frame {args.frame} outside dataset with {len(data)} rows.")
+    row = data[args.frame]
+    missing = set(rename) - set(row)
+    if missing:
+        raise ValueError(f"Rename source not present in recorded frame: {sorted(missing)}")
+    if rename:
+        observation_batch(row, rename)  # check collisions before running processors
+    raw = observation_batch(row, rename if args.policy == "tinyvla" else {})
+    robot_type = getattr(data.meta, "robot_type", None)
+    if isinstance(robot_type, str) and robot_type and "robot_type" not in raw:
+        raw["robot_type"] = [robot_type]
+    return raw, data.meta
+
+
 def prepare_profile(args):
-    """Build native policy and real input. Call prepare() then infer() for a direct prediction."""
+    """Load the policy and one fixed input. Call prepare() then infer() for a direct prediction."""
     from types import SimpleNamespace
     import torch
     from lerobot.configs import PreTrainedConfig
-    from lerobot.datasets.lerobot_dataset import LeRobotDataset
     from lerobot.policies.factory import make_pre_post_processors
     from lerobot.utils.import_utils import register_third_party_plugins
     from lerobot.utils.random_utils import set_seed
@@ -172,6 +245,8 @@ def prepare_profile(args):
     if not isinstance(rename, dict) or not all(isinstance(v, str) and v.startswith("observation.") and
                                                k.startswith("observation.") for k, v in rename.items()):
         raise ValueError("--rename-map must map observation feature names to observation feature names.")
+    if args.dataset is None and (args.dataset_root or args.episode is not None or args.frame or rename):
+        raise ValueError("Provide --dataset to select a dataset root, episode, frame or observation key mapping.")
     register_third_party_plugins()
     descriptor, requested = {}, {}
     if args.policy not in POLICY_NAMES:
@@ -179,21 +254,8 @@ def prepare_profile(args):
     elif json.loads(getattr(args, "policy_options", "{}")) != {}:
         raise ValueError("--policy-options is only supported for declared external policy fields.")
     set_seed(args.seed)
-    data = LeRobotDataset(args.dataset, root=args.dataset_root, episodes=[args.episode] if args.episode is not None else None)
-    if args.frame >= len(data):
-        raise ValueError(f"Frame {args.frame} outside dataset with {len(data)} rows.")
-    row = data[args.frame]
-    # Recorded actions and future supervision are not policy observations.
-    missing = set(rename) - set(row)
-    if missing:
-        raise ValueError(f"Rename source not present in recorded frame: {sorted(missing)}")
-    if rename:
-        observation_batch(row, rename)  # check collisions before running processors
-    raw = observation_batch(row, {})
+    raw, data_meta = recorded_input(args, rename) if args.dataset is not None else (None, None)
     notices = []
-    robot_type = getattr(data.meta, "robot_type", None)
-    if isinstance(robot_type, str) and robot_type and "robot_type" not in raw:
-        raw["robot_type"] = [robot_type]
     if args.policy == "tinyvla":
         from lerobot_policy_tinyvla.configuration_tinyvla import TinyVLAConfig
         from inference_profile_tiny import make_proxy
@@ -206,7 +268,6 @@ def prepare_profile(args):
                             inference_python=args.tiny_python or "", seed=args.seed)
         policy = make_proxy(cfg)
         preprocessor, _ = make_pre_post_processors(policy_cfg=cfg)
-        raw = observation_batch(row, rename)
     else:
         if args.policy in POLICY_NAMES:
             cfg = PreTrainedConfig.from_pretrained(args.checkpoint)
@@ -215,13 +276,21 @@ def prepare_profile(args):
         if args.device:
             cfg.device = args.device
         cfg.pretrained_path = args.checkpoint
-        policy, different_labels, notices = load_observation_policy(cfg, data.meta, rename)
+        processor_data = {}
+        if data_meta is None:
+            policy = load_synthetic_policy(cfg)
+        else:
+            policy, different_labels, notices = load_observation_policy(cfg, data_meta, rename)
+            if not different_labels:
+                processor_data = {"dataset_stats": data_meta.stats, "dataset_meta": data_meta}
         overrides = {"device_processor": {"device": str(cfg.device)}}
         if rename:
             overrides["rename_observations_processor"] = {"rename_map": rename}
-        processor_data = {} if different_labels else {"dataset_stats": data.meta.stats, "dataset_meta": data.meta}
         preprocessor, _ = make_pre_post_processors(policy_cfg=cfg, pretrained_path=args.checkpoint,
             preprocessor_overrides=overrides, **processor_data)
+    if raw is None:
+        raw = synthetic_batch(cfg)
+        notices.append("Dummy input uses zeros and a fixed task. Data-dependent execution may differ on real observations.")
     effective = effective_policy_options(cfg, descriptor, requested)
     policy.eval()
     holder = {}
@@ -243,19 +312,26 @@ def prepare_profile(args):
             return predict_once(args.policy, policy, holder["batch"], descriptor)
 
     return SimpleNamespace(policy=policy, prepare=prepare, infer=infer, holder=holder, cfg=cfg,
-                           rename=rename, input_notices=notices, descriptor=descriptor, policy_options=effective)
+                           rename=rename, input_notices=notices, descriptor=descriptor, policy_options=effective,
+                           input_shapes={key: list(value.shape) for key, value in raw.items() if torch.is_tensor(value)})
 
 
 def profile(args):
     import torch
     from inference_profile_catalog import component_for, extra_parameter_roots, prediction_unit, process_boundary
-    from inference_profile_metrics import measure_inference
+    from inference_profile_metrics import measure_inference, trace_inference
     runtime = prepare_profile(args)
     policy, cfg = runtime.policy, runtime.cfg
     external = process_boundary(args.policy) == "external_worker"
+    def component(name):
+        return component_for(args.policy, name, runtime.descriptor)
+
+    def roots():
+        return extra_parameter_roots(args.policy, policy)
+
     try:
-        result = measure_inference(policy, runtime.infer, lambda name: component_for(args.policy, name, runtime.descriptor),
-                                   prepare=runtime.prepare, extra_roots=lambda: extra_parameter_roots(args.policy, policy),
+        result = measure_inference(policy, runtime.infer, component,
+                                   prepare=runtime.prepare, extra_roots=roots,
                                    warmups=args.warmups, repeats=args.repeats, device=cfg.device,
                                    trace_supported=not external,
                                    trace_reason="Weights execute in a separate worker." if external else None)
@@ -263,16 +339,26 @@ def profile(args):
             from inference_profile_tiny import worker_parameters
             runtime.prepare()
             result["parameters"] = worker_parameters(policy, runtime.holder["batch"])
+    except (RuntimeError, ValueError, KeyError, TypeError, IndexError, AttributeError, OSError) as exc:
+        # Do not retry inference or count the TinyVLA host proxy as its worker model.
+        if not external:
+            counts = trace_inference(policy, runtime.infer, component, extra_roots=roots, trace_supported=False)
+            resident = counts["total"]["resident"]
+            if resident is not None:
+                exc.add_note(f"Loaded parameters: {resident:,}. Used parameters and inference time were not measured.")
+        raise
     finally:
         close = getattr(policy, "close", None)
         if callable(close):
             close()
+    mode = "synthetic" if args.dataset is None else "recorded"
     result.update({"policy": args.policy, "checkpoint": args.checkpoint, "dataset": args.dataset,
                    "dataset_root": str(args.dataset_root) if args.dataset_root else None,
-                   "dataset_episode": args.episode, "dataset_frame": args.frame, "batch_size": 1, "seed": args.seed,
+                   "dataset_episode": args.episode, "dataset_frame": args.frame if args.dataset is not None else None,
+                   "batch_size": 1, "seed": args.seed, "input_mode": mode, "input_shapes": runtime.input_shapes,
                    "device": str(cfg.device), "torch_version": str(torch.__version__),
                    "lerobot_version": version("lerobot"), "unit": prediction_unit(args.policy, runtime.descriptor),
-                   "input_scope": "one recorded observation, fresh episode, preprocessing outside timer",
+                   "input_scope": f"one {mode} observation, fresh episode, preprocessing outside timer",
                    "rename_map": runtime.rename, "input_notices": runtime.input_notices})
     if runtime.policy_options:
         result["policy_options"] = runtime.policy_options
@@ -290,8 +376,9 @@ def format_report(result):
     p = result["parameters"]
     def fmt(n):
         return f"{n:,}" if isinstance(n, int) else "Not measured"
-    rows = ["Model Profiling", f"{result['policy']} · {result['checkpoint']}",
-            f"Dataset {result['dataset']} · Episode {result.get('dataset_episode')} · Frame {result['dataset_frame']}",
+    source = ("Dummy Input · Fixed Synthetic Observation" if result.get("input_mode") == "synthetic" else
+              f"Dataset {result['dataset']} · Episode {result.get('dataset_episode')} · Frame {result['dataset_frame']}")
+    rows = ["Model Profiling", f"{result['policy']} · {result['checkpoint']}", source,
             f"Prediction unit {result['unit']} · Batch size {result['batch_size']} · Device {result['device']}",
             f"Mean {t['mean_ms']:.3f} ms · Median {t['median_ms']:.3f} ms · 95th percentile {t['p95_ms']:.3f} ms",
             f"Timed runs {t['repeats']} · Warmup runs {t['warmups']}",

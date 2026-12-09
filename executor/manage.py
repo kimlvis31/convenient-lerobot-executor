@@ -1165,96 +1165,50 @@ def choose_evaluation_environment(environments, preferred, model, tiny):
 
 def inference_profile_menu(inventory, root, conda, env_map, native_env, environments, history, display):
     from inference_profile_catalog import POLICY_NAMES
-    from inference_profile_defaults import resolve_profile_defaults
+    from inference_profile_defaults import resolve_profile_environment, resolve_recorded_sample
     from process_lifecycle import owned_process
 
-    # Keep the same resolution when Back replays the questions for this checkpoint.
-    resolved = {}
-
     def settings():
-        automatic = choose("Profiling Setup", [(True, "Use Automatic Defaults"), (False, "Use Custom Settings")])
         plugins = set(environments.custom_policy_names()) - set(POLICY_NAMES)
         models = [(name, name) for name in sorted(POLICY_NAMES)]
         models.extend((name, f"{name} [Custom Policy]") for name in sorted(plugins))
         model = choose("Policy to Profile", models, default=None)
         checkpoint = choose_model(inventory, model)
+        recorded = choose("Profiling Input", [(False, "Dummy Input"), (True, "Recorded Dataset")])
         preferred = native_env if model == "tinyvla" else env_map.get(model, native_env)
-        if automatic:
-            key = (model, checkpoint)
-            if key not in resolved:
-                resolved[key] = resolve_profile_defaults(model, checkpoint, root, environments, preferred)
-            env, dataset, reason = resolved[key]
-            if reason:
-                print(f"\nAutomatic Inputs Unavailable: {reason}")
-                if not choose("How Would You Like to Proceed?", [(False, "Return to Main Menu"),
-                                                                (True, "Use Custom Settings")]):
-                    return None
-                automatic = False
-
-        if automatic:
-            episode, frame = dataset["episode"], dataset["frame"]
-            device = rename = ""
-            warmups, repeats = 3, 10
-        else:
-            env = select_path("Policy Runtime Environment (Conda)", [(name, name) for name in
-                              sorted(environments.names, key=lambda n: (n != preferred, n))],
-                              default=preferred, convert=lambda name: name)
-            if model in plugins and model not in environments.catalog(env).get("custom_policies", ()):
-                raise ValueError(f"Custom policy {model} is not registered in {env}.")
-            dataset = native_dataset(inventory, label="Observation Dataset")
-            metadata = Path(dataset["dataset_root"]) / "selection.json"
-            selected = read_json(metadata) if dataset["dataset_root"] and metadata.is_file() else {}
-            saved = (selected or {}).get("train_episodes", [])
-            default_episode = str(saved[0]) if len(saved) == 1 else None
-            episode = ask("Dataset Episode (optional)", default_episode, optional=True)
-            if episode and not episode.isdecimal():
-                raise ValueError("Enter a nonnegative integer for the episode number.")
-            frame = number("Observation Frame Index (starts at 0)", 0, minimum=0)
-            device = ask("Inference Device (press Enter to use the checkpoint setting)", optional=True)
-            rename = ask("Observation Key Mapping (optional, e.g. {\"observation.image\":\"observation.images.camera1\"})",
-                         optional=True)
-            warmups = number("Warmup Runs", 3, minimum=0)
-            repeats = number("Timed Runs", 10)
+        env = resolve_profile_environment(environments, preferred, model)
         worker = ["python", "-B", str(Path(__file__).with_name("inference_profile.py")),
-                  "--policy", model, "--checkpoint", checkpoint, "--dataset", dataset["dataset"],
-                  "--frame", str(frame), "--warmups", str(warmups), "--repeats", str(repeats)]
-        if dataset["dataset_root"]:
-            worker.extend(["--dataset-root", dataset["dataset_root"]])
-        if episode not in (None, ""):
-            worker.extend(["--episode", str(episode)])
-        if device:
-            worker.extend(["--device", device])
-        if rename:
-            worker.extend(["--rename-map", rename])
-        if model in plugins:
-            catalog = environments.catalog(env)
-            options = custom_policy_choices(model, catalog)
-            overrides = choose_custom_overrides(model, catalog, options)
-            if overrides:
-                worker.extend(["--policy-options", json.dumps(overrides)])
-                print(f"Policy Overrides: {json.dumps(overrides)}")
-        if model == "tinyvla" and not automatic:
-            tiny_python = ask("TinyVLA Worker Python Path (press Enter for automatic detection)", optional=True)
-            if tiny_python:
-                worker.extend(["--tiny-python", tiny_python])
-        print(f"\nPolicy: {model}\nCheckpoint: {checkpoint}\nPolicy Runtime Environment (Conda): {env}")
-        print(f"Observation Dataset: {dataset['dataset_root'] or dataset['dataset']}")
-        print(f"Episode: {episode if episode not in (None, '') else 'Full Dataset'}  |  Frame: {frame}")
-        if automatic:
+                  "--policy", model, "--checkpoint", checkpoint, "--warmups", "3", "--repeats", "10"]
+        if recorded:
+            dataset, reason = resolve_recorded_sample(model, checkpoint, root, datasets=inventory.datasets)
+            if reason:
+                print(f"\nRecorded Dataset Unavailable: {reason}")
+                if not choose("How Would You Like to Proceed?", [(False, "Return to Main Menu"),
+                                                                (True, "Use Dummy Input")]):
+                    return None
+                recorded = False
+        if recorded:
+            worker.extend(["--dataset", dataset["dataset"], "--dataset-root", dataset["dataset_root"],
+                           "--frame", str(dataset["frame"])])
+            if dataset["episode"] is not None:
+                worker.extend(["--episode", str(dataset["episode"])])
+            print(f"Recorded Dataset: {dataset['dataset_root']}")
+            episode = dataset["episode"] if dataset["episode"] is not None else "Full Dataset"
+            print(f"Episode: {episode}  |  Frame: {dataset['frame']}")
             print(f"Automatic Selection: {dataset['basis']}")
-        return conda_command(conda, env, worker), automatic
+        else:
+            print("Dummy Input: Generated from the checkpoint configuration")
+        print(f"Policy: {model}\nCheckpoint: {checkpoint}\nRuntime: {env}")
+        return conda_command(conda, env, worker)
 
-    request = history.run(settings)
-    if request is None:
+    command = history.run(settings)
+    if command is None:
         return
-    command, automatic = request
-    options = {}
-    if automatic:
-        options["env"] = dict(os.environ, HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
-    print("Preparing the checkpoint and recorded observation...", flush=True)
+    offline = dict(os.environ, HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    print("Preparing the checkpoint and profiling input...", flush=True)
     result, tail = None, []
     with owned_process(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       text=True, encoding="utf-8", errors="replace", **options) as child:
+                       text=True, encoding="utf-8", errors="replace", env=offline) as child:
         for line in child.stdout:
             if line.startswith("PROFILE_RESULT "):
                 result = json.loads(line.removeprefix("PROFILE_RESULT "))
@@ -1263,9 +1217,8 @@ def inference_profile_menu(inventory, root, conda, env_map, native_env, environm
                 print(line.rstrip(), flush=True)
         code = child.wait()
     if code or result is None:
-        hint = ("\nAutomatic profiling runs offline. Check the local model and dataset files "
-                "or choose Use Custom Settings.") if automatic else ""
-        display.notice("Model Profiling Failed\n" + "\n".join(tail) + hint)
+        display.notice("Model Profiling Failed\n" + "\n".join(tail)
+                       + "\nProfiling runs offline. Check the local files and installed runtime.")
         return
     from inference_profile import format_report
     display.notice(format_report(result))
