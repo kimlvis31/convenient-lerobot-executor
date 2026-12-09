@@ -4,6 +4,15 @@ Register a trusted policy plugin once in each LeRobot environment that will run 
 
 Keep the plugin source, model weights, private datasets, local descriptor and saved job settings out of GitHub. Keep custom source and assets outside the convLexecutor checkout. Never commit personal paths, credentials or run outputs. The names and snippets below are illustrative.
 
+## Create an independent model copy
+
+When the user requests an independent copy of an existing policy, follow these steps before using the setup instructions below.
+
+1. Confirm the source policy, checkpoint revision and intended changes. Preserve the originals. Create a separate plugin outside this checkout with its own policy ID. Copy the policy-specific configuration, model, processor and core implementation, retaining applicable license notices. Update internal imports to use the copy. Avoid subclassing or importing the original policy implementation. Shared public LeRobot utilities and base interfaces are fine.
+2. Copy the checkpoint weights, all shards and indexes, processor files and configuration into a new external directory as regular files. Resolve source links when copying. Do not use symbolic links or hard links. Verify matching SHA-256 hashes for unchanged files and distinct file identities for source and destination (device and inode on Linux). Confirm that the original files remain unchanged.
+3. Change only the copied configuration's policy type and settings explicitly authorized by the user. Check the configuration diff. Preserve the original behavior for unspecified options. Never invent layer-skipping schemes or other experimental settings.
+4. Register the plugin and set its local `default_checkpoint` to the copied directory as described below. Keep private source, weights, processors and the local descriptor outside this checkout and out of Git. Verify that the original and copied policies are separate choices and that pressing Enter selects the copy's checkpoint for training initialization, evaluation and profiling.
+
 ## 1. Register the external package
 
 For the LeRobot version in the [setup guide](README.md#manual-setup), use an importable package whose installed distribution metadata has the same literal name, including underscores. For example, use `lerobot_policy_lab_policy` for a policy named `lab_policy`. Pick a unique policy ID. Leave built-in names and the bundled TinyVLA adapter reserved.
