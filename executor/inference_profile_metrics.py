@@ -143,7 +143,7 @@ def _compiled_function(value):
     return False
 
 
-def _opaque_call(frame, event, target):
+def _opaque_call(frame, event, target, inventory, torch):
     """Conservatively refuse known execution backends that bypass eager tensor dispatch."""
     if event == "call":
         module = frame.f_globals.get("__name__", "")
@@ -151,12 +151,35 @@ def _opaque_call(frame, event, target):
     elif event == "c_call":
         module = getattr(target, "__module__", "") or ""
         name = getattr(target, "__name__", "")
+        if (name in {"data_ptr", "numpy", "__dlpack__", "storage", "untyped_storage", "tolist"}
+                and frame.f_globals.get("__name__") != __name__):
+            owner = getattr(target, "__self__", None)
+            if isinstance(owner, torch.Tensor) and inventory.identify(owner, torch):
+                raise TraceUnavailable(f"Parameter storage exported through {name}; numerical use is opaque.")
     else:
         return
-    if (module.startswith(("triton.runtime.", "triton.backends.")) and name in {"run", "launch", "__call__"}
-            or module.startswith(("cupy.", "onnxruntime.", "tensorrt", "torch_tensorrt", "torch._inductor."))
+    if (module == "threading" and name == "start"
+            or module.startswith("concurrent.futures.") and name == "submit"):
+        raise TraceUnavailable("A Python worker was started during inference; its dispatch is unobserved.")
+    # Importing compiler/attention packages is normal even in eager torch. Only
+    # known execution boundaries invalidate a trace; setup, imports and metadata
+    # calls within those packages are not evidence that a kernel was launched.
+    if (name == "<module>" or frame.f_globals.get("__name__") == __name__):
+        return
+    if (module.startswith(("triton.runtime.", "triton.backends."))
+            and name in {"run", "launch", "c_wrapper"}
+            or module.startswith("torch._inductor.runtime.triton_heuristics")
+            and name in {"run", "launch"}
+            or module.startswith(("cupy._core.raw", "cupy.cuda.function"))
+            and name in {"__call__", "linear_launch", "launch"}
+            or module.startswith(("onnxruntime.", "onnxruntime_pybind11_state", "tensorrt", "torch_tensorrt"))
+            and name in {"run", "run_with_iobinding", "run_with_ort_values", "execute", "execute_v2",
+                         "execute_async", "execute_async_v2", "execute_async_v3"}
             or module.startswith(("flash_attn_2_cuda", "flash_attn_3_cuda", "causal_conv1d_cuda",
-                                  "selective_scan_cuda", "bitsandbytes.functional"))
+                                  "selective_scan_cuda"))
+            and name in {"fwd", "bwd", "varlen_fwd", "fwd_kvcache", "causal_conv1d_fwd", "causal_conv1d_update"}
+            or module.startswith("bitsandbytes.functional")
+            and name in {"gemv_4bit", "int8_linear_matmul", "igemm", "igemmlt", "dequantize_4bit"}
             or module.startswith("torch._dynamo.eval_frame") and name == "compile_wrapper"):
         raise TraceUnavailable(f"Unobservable external or compiled call {module}.{name}")
 
@@ -208,7 +231,7 @@ def _trace(roots, invoke, inventory, torch):
     # This observer is active only on the untimed call in the isolated profiling worker.
     with Mode():
         try:
-            sys.setprofile(_opaque_call)
+            sys.setprofile(lambda frame, event, arg: _opaque_call(frame, event, arg, inventory, torch))
             result = invoke()
         finally:
             sys.setprofile(None)

@@ -100,3 +100,124 @@ class ParameterTraceTests(unittest.TestCase):
         args = torch.tensor([0, 0, 2])
         report = trace_inference(table, lambda: table(args), lambda _: "embedding")
         self.assertEqual(report["total"]["used"], 24)
+
+@unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch unavailable")
+class ProfileBoundaryTests(unittest.TestCase):
+    def test_lazy_hidden_root_is_resolved_only_after_first_real_prediction(self):
+        import torch
+        from inference_profile_metrics import measure_inference
+        policy = torch.nn.Linear(2, 2, bias=False).eval()
+        hidden, counts = {}, []
+        x = torch.ones(1, 2)
+
+        def predict():
+            counts.append(True)
+            if not hidden:
+                hidden["encoder"] = torch.nn.Linear(2, 1, bias=False).eval()
+            return hidden["encoder"](policy(x))
+
+        def roots():
+            self.assertGreater(len(counts), 0, "lazy module was resolved before inference")
+            yield "hidden", hidden["encoder"]
+
+        report = measure_inference(policy, predict, lambda n: n.split(".")[0], extra_roots=roots,
+                                   warmups=0, repeats=2)
+        self.assertEqual(len(report["timing"]["samples_ms"]), 2)
+        self.assertEqual(report["parameters"]["trace_sample_count"], 1)
+        self.assertEqual(report["parameters"]["total"], {"resident": 6, "used": 6})
+        self.assertEqual(report["parameters"]["modules"]["hidden"], {"resident": 2, "used": 2})
+
+    def test_unresolved_external_weights_preserve_timing(self):
+        import torch
+        from inference_profile_metrics import measure_inference
+        policy = torch.nn.Linear(2, 2).eval()
+        x = torch.ones(1, 2)
+
+        def missing():
+            raise ValueError("external encoder inaccessible")
+
+        result = measure_inference(policy, lambda: policy(x), lambda n: "encoder", extra_roots=missing,
+                                   warmups=0, repeats=2)
+        self.assertEqual(len(result["timing"]["samples_ms"]), 2)
+        trace = result["parameters"]
+        self.assertEqual(trace["status"], "unavailable")
+        self.assertEqual(trace["trace_sample_count"], 0)
+        self.assertIn("external encoder inaccessible", trace["reason"])
+        self.assertIsNone(trace["total"]["used"])
+
+    def test_disjoint_flat_storage_does_not_count_the_neighbor(self):
+        import torch
+        from inference_profile_metrics import trace_inference
+        flat = torch.arange(8, dtype=torch.float32)
+        policy = torch.nn.Module().eval()
+        policy.left = torch.nn.Parameter(flat[:4])
+        policy.right = torch.nn.Parameter(flat[4:])
+
+        def predict():
+            # Creating a view of the left tensor is not a numerical weight read.
+            policy.left.view(2, 2)
+            return policy.right[1::2].sum()
+
+        report = trace_inference(policy, predict, lambda n: n)
+        self.assertEqual(report["status"], "observed", report)
+        self.assertEqual(report["total"], {"resident": 8, "used": 4})
+        self.assertEqual(report["modules"]["left"]["used"], 0)
+        self.assertEqual(report["modules"]["right"]["used"], 4)
+
+    def test_partially_overlapping_parameter_views_have_no_spurious_total(self):
+        import torch
+        from inference_profile_metrics import trace_inference
+        flat = torch.arange(6, dtype=torch.float32)
+        policy = torch.nn.Module().eval()
+        policy.left = torch.nn.Parameter(flat[:4])
+        policy.right = torch.nn.Parameter(flat[2:])
+        report = trace_inference(policy, lambda: policy.left.sum() + policy.right.sum(), lambda n: n)
+        self.assertEqual(report["status"], "unavailable")
+        self.assertIn("Overlapping", report["reason"])
+        self.assertIsNone(report["total"]["used"])
+
+    def test_real_compiled_instance_method_is_detected_without_running_compiler(self):
+        import torch
+        from inference_profile_metrics import trace_inference
+        if not hasattr(torch, "compile"):
+            self.skipTest("torch.compile unavailable")
+        policy = torch.nn.Linear(2, 2, bias=False).eval()
+        # Wrap only an arbitrary bound method; no OptimizedModule and no loading-time flag.
+        policy.sample_actions = torch.compile(policy.forward, backend="eager")
+        if not hasattr(policy.sample_actions, "_torchdynamo_orig_callable"):
+            self.skipTest("this installation disabled the torch.compile wrapper")
+        report = trace_inference(policy, lambda: self.fail("compiled call must not be traced"), lambda n: n)
+        self.assertEqual(report["status"], "unavailable")
+        self.assertIn("compiled", report["reason"].lower())
+        self.assertIsNone(report["total"]["used"])
+
+    def test_existing_python_profile_hook_is_not_replaced(self):
+        import sys
+        import torch
+        from inference_profile_metrics import trace_inference
+        policy = torch.nn.Linear(2, 2).eval()
+        previous = sys.getprofile()
+        def observer(frame, event, arg):
+            return None
+        try:
+            sys.setprofile(observer)
+            trace = trace_inference(policy, lambda: policy(torch.zeros(1, 2)), lambda n: n)
+            self.assertIs(sys.getprofile(), observer)
+        finally:
+            sys.setprofile(previous)
+        self.assertEqual(trace["status"], "unavailable")
+        self.assertIn("existing Python profiler", trace["reason"])
+
+    def test_raw_weight_pointer_escape_is_not_reported_as_partial_success(self):
+        import torch
+        from inference_profile_metrics import trace_inference
+        policy = torch.nn.Linear(2, 2).eval()
+        def predict():
+            # The normal bias read would otherwise hide a missed raw access to the weight.
+            computed = policy.bias * 2
+            policy.weight.data_ptr()
+            return computed
+        trace = trace_inference(policy, predict, lambda n: n)
+        self.assertEqual(trace["status"], "unavailable", trace)
+        self.assertIn("data_ptr", trace["reason"])
+        self.assertIsNone(trace["total"]["used"])
