@@ -21,6 +21,7 @@ def parser():
     p.add_argument("--repeats", type=int, default=10)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--tiny-python", help="TinyVLA worker interpreter")
+    p.add_argument("--policy-options", default="{}", help="JSON object of declared external policy overrides")
     p.add_argument("--rename-map", default="{}", help="JSON object mapping recorded observation keys to policy keys")
     return p
 
@@ -121,6 +122,37 @@ def load_observation_policy(cfg, data_meta, rename):
     return policy, different, notices
 
 
+def external_profile_config(args, config_class):
+    """Resolve a registered plugin and pass explicit choices through the native config loader."""
+    from dataclasses import fields
+    from adapters import flag
+    from custom_policies import descriptor_for, validate_policy_options
+    from policy_listing import is_custom_policy
+
+    registered = config_class.get_known_choices().get(args.policy)
+    if registered is None or not is_custom_policy(args.policy, registered):
+        raise ValueError(f"No installed LeRobot policy plugin is registered for {args.policy!r}.")
+    descriptor = descriptor_for(args.policy)
+    names = {item.name for item in fields(registered) if item.init}
+    values = validate_policy_options(args.policy, json.loads(args.policy_options), names, descriptor=descriptor)
+    overrides = [flag(name, value) for name, value in values.items()]
+    cfg = config_class.from_pretrained(args.checkpoint, **({"cli_overrides": overrides} if overrides else {}))
+    if cfg.type != args.policy or not isinstance(cfg, registered):
+        raise ValueError(f"Selected {args.policy}, but checkpoint declares {cfg.type}.")
+    return cfg, descriptor, values
+
+
+def effective_policy_options(cfg, descriptor, requested):
+    """Record what LeRobot actually loaded, including untouched checkpoint defaults."""
+    effective = {key: getattr(cfg, key) for key in descriptor.get("policy_options", {})}
+    for key, value in effective.items():
+        if type(value) is not type(descriptor["policy_options"][key]["default"]):
+            raise ValueError(f"Loaded field {key} does not match its declared scalar type.")
+        if key in requested and value != requested[key]:
+            raise ValueError(f"The loaded policy did not apply the requested {key} value.")
+    return effective
+
+
 def prepare_profile(args):
     """Build native policy and real input. Call prepare() then infer() for a direct prediction."""
     from types import SimpleNamespace
@@ -132,8 +164,6 @@ def prepare_profile(args):
     from lerobot.utils.random_utils import set_seed
     from inference_profile_catalog import POLICY_NAMES, predict_once
 
-    if args.policy not in POLICY_NAMES:
-        raise ValueError(f"No verified inference entry for {args.policy}; available: {', '.join(POLICY_NAMES)}")
     if args.frame < 0 or (args.episode is not None and args.episode < 0) or args.repeats < 1 or args.warmups < 0:
         raise ValueError("Frame and warmups must be nonnegative, repeats positive.")
     if args.dataset_root and not (args.dataset_root / "meta/info.json").is_file():
@@ -143,6 +173,11 @@ def prepare_profile(args):
                                                k.startswith("observation.") for k, v in rename.items()):
         raise ValueError("--rename-map must map observation feature names to observation feature names.")
     register_third_party_plugins()
+    descriptor, requested = {}, {}
+    if args.policy not in POLICY_NAMES:
+        cfg, descriptor, requested = external_profile_config(args, PreTrainedConfig)
+    elif json.loads(getattr(args, "policy_options", "{}")) != {}:
+        raise ValueError("--policy-options is only supported for declared external policy fields.")
     set_seed(args.seed)
     data = LeRobotDataset(args.dataset, root=args.dataset_root, episodes=[args.episode] if args.episode is not None else None)
     if args.frame >= len(data):
@@ -173,7 +208,8 @@ def prepare_profile(args):
         preprocessor, _ = make_pre_post_processors(policy_cfg=cfg)
         raw = observation_batch(row, rename)
     else:
-        cfg = PreTrainedConfig.from_pretrained(args.checkpoint)
+        if args.policy in POLICY_NAMES:
+            cfg = PreTrainedConfig.from_pretrained(args.checkpoint)
         if cfg.type != args.policy:
             raise ValueError(f"Selected {args.policy}, but checkpoint declares {cfg.type}.")
         if args.device:
@@ -186,6 +222,7 @@ def prepare_profile(args):
         processor_data = {} if different_labels else {"dataset_stats": data.meta.stats, "dataset_meta": data.meta}
         preprocessor, _ = make_pre_post_processors(policy_cfg=cfg, pretrained_path=args.checkpoint,
             preprocessor_overrides=overrides, **processor_data)
+    effective = effective_policy_options(cfg, descriptor, requested)
     policy.eval()
     holder = {}
     def prepare():
@@ -203,10 +240,10 @@ def prepare_profile(args):
     def infer():
         ctx = torch.autocast(device_type=torch.device(cfg.device).type) if cfg.use_amp else nullcontext()
         with torch.no_grad(), ctx:
-            return predict_once(args.policy, policy, holder["batch"])
+            return predict_once(args.policy, policy, holder["batch"], descriptor)
 
     return SimpleNamespace(policy=policy, prepare=prepare, infer=infer, holder=holder, cfg=cfg,
-                           rename=rename, input_notices=notices)
+                           rename=rename, input_notices=notices, descriptor=descriptor, policy_options=effective)
 
 
 def profile(args):
@@ -217,7 +254,7 @@ def profile(args):
     policy, cfg = runtime.policy, runtime.cfg
     external = process_boundary(args.policy) == "external_worker"
     try:
-        result = measure_inference(policy, runtime.infer, lambda name: component_for(args.policy, name),
+        result = measure_inference(policy, runtime.infer, lambda name: component_for(args.policy, name, runtime.descriptor),
                                    prepare=runtime.prepare, extra_roots=lambda: extra_parameter_roots(args.policy, policy),
                                    warmups=args.warmups, repeats=args.repeats, device=cfg.device,
                                    trace_supported=not external,
@@ -234,9 +271,11 @@ def profile(args):
                    "dataset_root": str(args.dataset_root) if args.dataset_root else None,
                    "dataset_episode": args.episode, "dataset_frame": args.frame, "batch_size": 1, "seed": args.seed,
                    "device": str(cfg.device), "torch_version": str(torch.__version__),
-                   "lerobot_version": version("lerobot"), "unit": prediction_unit(args.policy),
+                   "lerobot_version": version("lerobot"), "unit": prediction_unit(args.policy, runtime.descriptor),
                    "input_scope": "one recorded observation, fresh episode, preprocessing outside timer",
                    "rename_map": runtime.rename, "input_notices": runtime.input_notices})
+    if runtime.policy_options:
+        result["policy_options"] = runtime.policy_options
     if args.policy == "smolvla":
         core = policy.model.vlm_with_expert
         result["layers"] = {"text": len(core.get_vlm_model().text_model.layers), "action_expert": len(core.lm_expert.layers)}
@@ -257,6 +296,8 @@ def format_report(result):
             f"Mean {t['mean_ms']:.3f} ms · Median {t['median_ms']:.3f} ms · 95th percentile {t['p95_ms']:.3f} ms",
             f"Timed runs {t['repeats']} · Warmup runs {t['warmups']}",
             "Unique Parameters (Module | Resident | Used in Inference)"]
+    if result.get("policy_options"):
+        rows.insert(2, "Policy Options " + json.dumps(result["policy_options"], ensure_ascii=False, sort_keys=True))
     for name, counts in p["modules"].items():
         rows.append(f"  {name} | {fmt(counts['resident'])} | {fmt(counts['used'])}")
     rows.append(f"  Total | {fmt(p['total']['resident'])} | {fmt(p['total']['used'])}")

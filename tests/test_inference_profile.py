@@ -306,7 +306,7 @@ class ProfileDefaultsTests(unittest.TestCase):
 
 
 class ProfileMenuAndWorkerTests(unittest.TestCase):
-    def _automatic_menu(self, resolution, *after_checkpoint):
+    def _automatic_menu(self, resolution, *after_checkpoint, plugin=None):
         from contextlib import nullcontext, redirect_stdout
         from io import StringIO
         from types import SimpleNamespace
@@ -315,8 +315,10 @@ class ProfileMenuAndWorkerTests(unittest.TestCase):
         from inventory import Inventory
         import manage
 
-        envs = SimpleNamespace(names={"robot", "fallback"}, catalog=lambda _: {})
-        row = sorted(POLICY_NAMES).index("smolvla") + 1
+        envs = SimpleNamespace(names={"robot", "fallback"}, catalog=lambda _: plugin or {},
+                               custom_policy_names=lambda: {"lab_policy"} if plugin else set())
+        model = "lab_policy" if plugin else "smolvla"
+        row = len(POLICY_NAMES) + 1 if plugin else sorted(POLICY_NAMES).index(model) + 1
         answers = ("5", "", str(row), "local/checkpoint", *after_checkpoint, "6")
         child = SimpleNamespace(stdout=StringIO("No inference in menu tests\n"), wait=lambda: 1)
         menu = StringIO()
@@ -325,7 +327,7 @@ class ProfileMenuAndWorkerTests(unittest.TestCase):
                 patch("process_lifecycle.owned_process", return_value=nullcontext(child)) as launch:
             self.assertIsNone(manage.wizard({}, Inventory(), ROOT, conda="conda", native_env="robot",
                                             environment_session=envs))
-        resolve.assert_called_once_with("smolvla", "local/checkpoint", ROOT, envs, "robot")
+        resolve.assert_called_once_with(model, "local/checkpoint", ROOT, envs, "robot")
         output = menu.getvalue()
         self.assertLess(output.index("Profiling Setup"), output.index("Policy to Profile"))
         self.assertIn("1. Use Automatic Defaults [Default]", output)
@@ -333,6 +335,70 @@ class ProfileMenuAndWorkerTests(unittest.TestCase):
         self.assertNotIn("Training Dataset:", output)
         self.assertNotRegex(output, r"[\uac00-\ud7a3]")
         return launch, output
+
+    def _plugin_catalog(self):
+        from unittest.mock import patch
+        options = {"layer_skip_scheme": {"choices": ["first", "alternate"], "default": "first"}}
+        self.enterContext(patch("custom_policies.load_custom_policies",
+                                return_value={"lab_policy": {"policy_options": options}}))
+        return {"custom_policies": ["lab_policy"], "policies": {"lab_policy": True},
+                "policy_fields": {"lab_policy": ["layer_skip_scheme"]}}
+
+    def test_external_policy_automatic_profile_prompts_only_for_declared_overrides(self):
+        import json
+        catalog = self._plugin_catalog()
+        data = {"dataset": "lab/data", "dataset_root": str(ROOT / "data"), "episode": 1,
+                "frame": 0, "basis": "Local sample"}
+        for answer in ("", "3"):
+            with self.subTest(answer=answer):
+                launch, output = self._automatic_menu(("robot", data, None), answer, plugin=catalog)
+                command = launch.call_args.args[0]
+                self.assertIn("lab_policy [Custom Policy]", output)
+                self.assertIn("Layer Skip Scheme", output)
+                self.assertNotIn("Use a Dataset Repository", output)
+                if answer:
+                    self.assertEqual(json.loads(command[command.index("--policy-options") + 1]),
+                                     {"layer_skip_scheme": "alternate"})
+                else:
+                    self.assertNotIn("--policy-options", command)
+
+    def test_external_policy_choices_reach_native_commands_without_losing_extra_flags(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        from adapters import NativeAdapter
+        from inventory import Inventory
+        import manage
+
+        catalog = self._plugin_catalog()
+        answers = ("1", "lab/data", "1", "", "", "", "", "", "3", "--num_workers=2",
+                   "", "", "", "", "", "", "2", "--policy.use_amp=false")
+        with patch("sys.stdin", StringIO("\n".join(answers) + "\n")), redirect_stdout(StringIO()):
+            train = manage.native_train(False, Inventory(), "lab_policy", catalog)
+            evaluation = manage.eval_settings("lab_policy", False, train, Inventory(), "pusht", catalog)
+        job = {"model": "lab_policy", "train": train, "eval": evaluation}
+        adapter = NativeAdapter(job, "run", ROOT, None, {"native": "robot"})
+        training = adapter.train().arguments
+        evaluation = adapter.evaluate(after_training=True).arguments
+        self.assertIn("--policy.type=lab_policy", training)
+        self.assertIn("--num_workers=2", training)
+        self.assertIn("--policy.layer_skip_scheme=alternate", training)
+        self.assertIn("--policy.layer_skip_scheme=first", evaluation)
+        self.assertIn("--policy.use_amp=false", evaluation)
+
+    def test_external_policy_rejects_unknown_or_duplicate_override(self):
+        from unittest.mock import patch
+        import manage
+
+        catalog = self._plugin_catalog()
+        options = manage.custom_policy_choices("lab_policy", catalog)
+        with patch("manage.choose", return_value="alternate"), \
+                patch("manage.extra_flags", return_value=["--policy.layer_skip_scheme=first"]):
+            with self.assertRaisesRegex(ValueError, "once"):
+                manage.custom_extra_flags("lab_policy", catalog, options)
+            catalog["policy_fields"]["lab_policy"] = []
+            with self.assertRaisesRegex(ValueError, "layer_skip_scheme"):
+                manage.custom_extra_flags("lab_policy", catalog, options)
 
     def test_automatic_profile_uses_recorded_frame_and_offline_worker_after_checkpoint(self):
         from inference_profile import parser
@@ -392,7 +458,7 @@ class ProfileMenuAndWorkerTests(unittest.TestCase):
                                                "warmups": 1, "repeats": 4},
                   "parameters": {"modules": {"vision": {"resident": 8, "used": 4}},
                                  "total": {"resident": 8, "used": 4}}}
-        envs = SimpleNamespace(names={"robot"}, catalog=lambda _: {})
+        envs = SimpleNamespace(names={"robot"}, catalog=lambda _: {}, custom_policy_names=set)
         answers = ("5", "2", str(row), "local/checkpoint", "1", "1", "local/data", "886", "7",
                    "cpu", "", "1", "4", "6")
         for code, line in [(0, "PROFILE_RESULT " + json.dumps(report)), (1, "Native error: camera missing")]:
@@ -516,3 +582,125 @@ class ProfileMenuAndWorkerTests(unittest.TestCase):
                     policy_cls.from_pretrained.assert_called_once_with(pretrained_name_or_path="checkpoint",
                                                                        config=cfg, revision="saved-revision")
                     policy.to.assert_called_once_with("cpu")
+
+
+class ExternalProfileTests(unittest.TestCase):
+    def test_local_descriptor_is_data_only_and_cannot_override_builtins(self):
+        import json
+        import os
+        from unittest.mock import patch
+        from custom_policies import load_custom_policies, validate_policy_options
+
+        spec = {"choices": [0, 1], "default": 0}
+        entry = {"prediction": "action_chunk", "components": "smolvla",
+                 "policy_options": {"scheme": spec}}
+        with patch.dict(os.environ, {"CONVLEX_CUSTOM_POLICIES": str(ROOT / "inside.json")}):
+            with self.assertRaisesRegex(ValueError, "outside"):
+                load_custom_policies()
+        with patch.dict(os.environ, {"CONVLEX_CUSTOM_POLICIES": str(ROOT.parent / "outside.json")}), \
+                patch.object(Path, "read_text") as read:
+            read.return_value = json.dumps({"policies": {"demo": entry}})
+            self.assertEqual(load_custom_policies(), {"demo": entry})
+            self.assertEqual(validate_policy_options("demo", {"scheme": 1}, ["scheme"]), {"scheme": 1})
+            for values in ({"scheme": True}, {"scheme": 2}, {"unknown": 0}):
+                with self.assertRaises(ValueError):
+                    validate_policy_options("demo", values)
+            for bad in ({"smolvla": entry}, {"demo": {"module": "untrusted"}},
+                        {"demo": {"policy_options": {"device": spec}}},
+                        {"demo": {"prediction": "arbitrary_method"}},
+                        {"demo": {"policy_options": {"field": {"choices": [1, True], "default": 1}}}}):
+                read.return_value = json.dumps({"policies": bad})
+                with self.assertRaises(ValueError):
+                    load_custom_policies()
+            read.return_value = '{"policies": {"demo": {}, "demo": {}}}'
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                load_custom_policies()
+
+    def test_generic_call_chunk_opt_in_and_exclusive_component_names(self):
+        from unittest.mock import Mock
+        from inference_profile_catalog import component_for, predict_once, prediction_unit
+
+        policy = Mock()
+        batch = {"observation.state": 1}
+        self.assertIs(predict_once("demo", policy, batch), policy.select_action.return_value)
+        self.assertIn("select_action", prediction_unit("demo"))
+        self.assertEqual(component_for("demo", "model.encoder.weight"), "Other / encoder")
+        options = {"prediction": "action_chunk", "components": {"model": "Base", "model.encoder": "Encoder"}}
+        self.assertIs(predict_once("demo", policy, batch, options), policy.predict_action_chunk.return_value)
+        self.assertIn("chunk", prediction_unit("demo", options))
+        self.assertEqual(component_for("demo", "model.encoder.weight", options), "Encoder")
+        self.assertEqual(component_for("demo", "model.encoder2.weight", options), "Base")
+        self.assertEqual(component_for("demo", "model.vlm_with_expert.lm_expert.layers.0.weight",
+                                       {"components": "smolvla"}), "Action expert")
+
+    def test_native_config_accepts_only_registered_fields_and_reports_applied_values(self):
+        from dataclasses import dataclass
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from inference_profile import effective_policy_options, external_profile_config, format_report
+
+        @dataclass
+        class DemoConfig:
+            type: str = "demo"
+            scheme: str = "saved"
+
+        DemoConfig.__module__ = "lerobot_policy_demo.configuration_demo"
+        loader = Mock()
+        loader.get_known_choices.return_value = {}
+        args = SimpleNamespace(policy="demo", checkpoint="local", policy_options='{"scheme":"alternate"}')
+        with self.assertRaisesRegex(ValueError, "registered"):
+            external_profile_config(args, loader)
+        loader.from_pretrained.assert_not_called()
+        loader.get_known_choices.return_value = {"demo": DemoConfig}
+        spec = {"choices": ["first", "alternate", "saved"], "default": "first"}
+        descriptor = {"policy_options": {"scheme": spec}}
+        with patch("custom_policies.descriptor_for", return_value=descriptor):
+            loader.from_pretrained.return_value = DemoConfig(scheme="alternate")
+            cfg, settings, values = external_profile_config(args, loader)
+            loader.from_pretrained.assert_called_once_with("local", cli_overrides=["--scheme=alternate"])
+            effective = effective_policy_options(cfg, settings, values)
+            self.assertEqual(effective, {"scheme": "alternate"})
+            with self.assertRaisesRegex(ValueError, "did not apply"):
+                effective_policy_options(DemoConfig(), settings, values)
+            args.policy_options = "{}"
+            loader.from_pretrained.return_value = DemoConfig()
+            cfg, settings, values = external_profile_config(args, loader)
+            loader.from_pretrained.assert_called_with("local")
+            self.assertEqual(effective_policy_options(cfg, settings, values), {"scheme": "saved"})
+            descriptor["policy_options"]["missing"] = spec
+            with self.assertRaisesRegex(ValueError, "Unknown configuration fields"):
+                external_profile_config(args, loader)
+        report = format_report({"policy": "demo", "checkpoint": "local", "dataset": "local/demo",
+                                "dataset_frame": 0, "unit": "select_action", "batch_size": 1, "device": "cpu",
+                                "policy_options": effective, "parameters": {"modules": {}, "total": {"resident": 1, "used": 1}},
+                                "timing": {"mean_ms": 1, "median_ms": 1, "p95_ms": 1, "repeats": 1, "warmups": 1}})
+        self.assertIn('"scheme": "alternate"', report)
+
+    def test_external_sample_requires_local_recording_and_matching_input_schema(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from inference_profile_defaults import resolve_profile_defaults
+
+        sample = {"dataset": "local/demo", "dataset_root": str(ROOT / "mock-data"), "episode": 2, "frame": 3}
+        config = {"type": "demo", "input_features": {"observation.state": {"type": "STATE", "shape": [8]}}}
+        data = {"features": {"observation.state": {"dtype": "float32", "shape": [8]}}}
+        envs = SimpleNamespace(names={"robot"}, catalog=lambda _: {"policies": {"demo": True}})
+        with patch("inference_profile_defaults.descriptor_for", return_value={"sample": sample}), \
+                patch("inference_profile_defaults.metadata", side_effect=lambda p: config if p.name == "config.json" else data), \
+                patch("inference_profile_defaults.require"), \
+                patch.object(Path, "rglob", return_value=[ROOT / "recording.parquet"]) as files:
+            env, record, reason = resolve_profile_defaults("demo", "local", ROOT, envs, "robot")
+            self.assertIsNone(reason)
+            self.assertEqual((env, record["episode"], record["frame"]), ("robot", 2, 3))
+            config["input_features"]["observation.images.cam"] = {"type": "VISUAL", "shape": [3, 12, 18]}
+            camera = {"dtype": "image", "shape": [3, 12, 18], "names": ["channels", "height", "width"]}
+            data["features"]["observation.images.cam"] = camera
+            self.assertIsNone(resolve_profile_defaults("demo", "local", ROOT, envs, "robot")[2])
+            camera["names"] = ["unknown", "width", "channels"]
+            self.assertIn("dimension order", resolve_profile_defaults("demo", "local", ROOT, envs, "robot")[2])
+            camera.update(shape=[12, 18, 3], names=["height", "width", "channel"])
+            self.assertIsNone(resolve_profile_defaults("demo", "local", ROOT, envs, "robot")[2])
+            data["features"]["observation.state"]["shape"] = [7]
+            self.assertIn("mismatch", resolve_profile_defaults("demo", "local", ROOT, envs, "robot")[2])
+            files.return_value = []
+            self.assertIn("recorded data", resolve_profile_defaults("demo", "local", ROOT, envs, "robot")[2])

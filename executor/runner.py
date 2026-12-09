@@ -21,7 +21,7 @@ import time
 from adapters import Stage, read_json, require
 from process_lifecycle import deferred_interrupts, owned_process, stop_process
 from progress_output import NativeProgressOutput, ProgressLine
-from policy_listing import policy_names_in_prefix
+from policy_listing import custom_policy_names_in_prefix, policy_names_in_prefix
 
 
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -119,10 +119,11 @@ def available_environments(conda, root):
     return set(environment_prefixes(conda, root))
 
 
-def environment_policy_names(conda, names, root):
+def environment_policy_names(conda, names, root, *, custom_only=False):
+    discover = custom_policy_names_in_prefix if custom_only else policy_names_in_prefix
     prefixes = environment_prefixes(conda, root)
     return {policy for name in names if name in prefixes or Path(name).is_absolute()
-            for policy in policy_names_in_prefix(prefixes.get(name, name))}
+            for policy in discover(prefixes.get(name, name))}
 
 
 def environment_catalog(conda, name, root):

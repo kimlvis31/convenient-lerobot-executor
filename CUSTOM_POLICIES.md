@@ -1,0 +1,89 @@
+# Custom LeRobot policies
+
+Register a trusted policy plugin once in each LeRobot environment that will run it. Restart convLexecutor. The registered policy becomes a native choice for **Training** and **Evaluation**, and appears under **Model Profiling** with a **[Custom Policy]** label. You can use a standard plugin without a convLexecutor configuration file.
+
+Keep the plugin source, model weights, private datasets, local descriptor and saved job settings out of GitHub. Keep custom source and assets outside the convLexecutor checkout. Never commit personal paths, credentials or run outputs. The names and snippets below are illustrative.
+
+## 1. Register the external package
+
+For the LeRobot version in the [setup guide](README.md#manual-setup), use an importable package whose installed distribution metadata has the same literal name, including underscores. For example, use `lerobot_policy_lab_policy` for a policy named `lab_policy`. Pick a unique policy ID. Leave built-in names and the bundled TinyVLA adapter reserved.
+
+```text
+external-project/
+  pyproject.toml                       # [project] name = "lerobot_policy_lab_policy"
+  src/lerobot_policy_lab_policy/
+    __init__.py                        # from .configuration_lab_policy import LabConfig
+    configuration_lab_policy.py
+    modeling_lab_policy.py
+    processor_lab_policy.py
+```
+
+Use a literal registration decorator in a `configuration_*.py` file. The package initializer must import the configuration so LeRobot registers it at runtime. A minimal registration outline follows.
+
+```python
+from dataclasses import dataclass
+from lerobot.configs import PreTrainedConfig
+
+@PreTrainedConfig.register_subclass("lab_policy")
+@dataclass
+class LabConfig(PreTrainedConfig):
+    layer_skip_scheme: str = "first"
+    # Implement the required configuration methods for the installed LeRobot version.
+```
+
+Implement the matching policy class in the sibling modeling module using LeRobot's naming convention. A class named `LabConfig` maps to `LabPolicy` when replacing the `Config` suffix with `Policy`. Provide the native processor factory and a checkpoint exported with the matching `config.json` type, weights, and saved pre/postprocessor files. The plugin owns the model implementation, including how any skip scheme changes its forward pass.
+
+Install the trusted project in a compatible environment using its normal installation procedure. For example, after installing its dependencies:
+
+```bash
+conda activate lerobot
+python -m pip install --no-deps --editable /absolute/path/to/external-project
+```
+
+The menu scans installed package metadata and source declarations. An entry in the menu confirms discovery only. The selected environment must also import the plugin, resolve its native policy class and support the requested operation. Runtime checks and native commands execute installed plugin code. If an entry is missing, check the distribution name, editable source path, literal decorator and package initializer. Install the plugin in both environments if training and evaluation use different ones.
+
+## 2. Optionally declare local choices and profiling inputs
+
+Use `~/.config/convlexecutor/custom_policies.json` (or `$XDG_CONFIG_HOME/convlexecutor/custom_policies.json`). To choose a different file, set `CONVLEX_CUSTOM_POLICIES` to its absolute path in both the manager and worker environments. The file must be outside this checkout. It describes already installed policies. It cannot install code or register a class.
+
+```json
+{
+  "policies": {
+    "lab_policy": {
+      "policy_options": {
+        "layer_skip_scheme": {
+          "label": "Layer Skip Scheme",
+          "choices": ["first", "alternate"],
+          "default": "first"
+        }
+      },
+      "prediction": "action_chunk",
+      "components": {
+        "model.encoder": "Encoder",
+        "model.action_head": "Action Head"
+      },
+      "sample": {
+        "dataset": "lab/recordings",
+        "dataset_root": "/absolute/path/to/recordings",
+        "episode": 0,
+        "frame": 0
+      }
+    }
+  }
+}
+```
+
+All four sections under the policy ID are optional.
+
+- **policy_options** declares flat policy configuration fields. Each field requires distinct scalar choices of one type and a matching default. The label is optional. Press Enter on **Use Policy or Checkpoint Default** to omit that override. The declared default never overwrites a saved checkpoint. Paths, credentials and executor-managed configuration fields are restricted.
+- **prediction** defaults to `select_action` after reset. Choose `action_chunk` only if `predict_action_chunk` supports a fresh call with that observation.
+- **components** maps parameter prefixes to display names. The longest matching prefix wins. Unmatched parameters keep an **Other** group. A built-in policy name such as `"smolvla"` can reuse its grouping rules for a matching architecture.
+- **sample** selects a recorded LeRobot dataset by repository ID, absolute local root, original episode number and zero-based frame within that episode. Supply `meta/info.json`, recorded Parquet data under `data/` and all required metadata and videos. Automatic profiling checks state and camera names and shapes against the checkpoint, then reads the real frame offline. The loader still needs the specified episode, frame and compatible processors. Without this section, automatic setup tries the local pinned LIBERO example. Use **Use Custom Settings** for other inputs or mappings.
+
+## 3. Run and verify
+
+1. Choose **Configure a New Job**, select the native policy, then choose **Training** or **Evaluation**. Select any declared choices before launch. For example, an explicit selection produces `--policy.layer_skip_scheme=alternate`. Avoid specifying the same option again under **Additional LeRobot Options**. Training continuation restores the saved configuration. Only features supported by the installed native policy and benchmark can run.
+2. Choose **Model Profiling**, select automatic or custom setup, then select the same policy and checkpoint. Both modes offer declared choices. An explicit selection is passed as `--policy-options '{"layer_skip_scheme":"alternate"}'` to the profiling worker. Check the reported configuration and prediction unit. For comparisons, keep the checkpoint, observation, device and run counts fixed.
+3. Run `python -B tests/run_tests.py profile` for the executor checks. Verify your own plugin separately with a direct native run, the same executor command and a real observation. Menu tests cannot certify third-party models, task success or statistical performance.
+
+Parameter counts describe observed weight tensor use during a fresh in-process prediction. Shared weights count once. Compiled or opaque operations can make counts unavailable. Work in separate processes and weights hidden outside the registered policy modules require dedicated instrumentation. Do not interpret missing counts as zero.

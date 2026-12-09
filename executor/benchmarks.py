@@ -16,6 +16,7 @@ from typing import Literal, get_args, get_origin, get_type_hints
 from adapters import (EVALUATION_POLICY_OPTIONS, PEFT_POLICIES, TRAINING_SWITCHES,
                       is_policy_training_option, numeric_policy_container)
 from evaluation_cameras import robotwin_directory
+from policy_listing import custom_policy_names_in_prefix, is_custom_policy
 from policy_extensions import (POLICY_EXTENSIONS, extension_problems, extension_runtime_issue,
                                extension_specs, install_extensions)
 
@@ -407,11 +408,16 @@ def environment_catalog():
     versions = installed_versions()
     policies, trainable, options, issues, policy_installable = {}, {}, {}, {}, []
     policy_fields, evaluation_options = {}, {}
+    custom_policies = set()
     for name, config in PreTrainedConfig.get_known_choices().items():
-        if config.__module__.startswith("lerobot.policies."):
-            missing = sorted({req.name for req in policy_requirements(distribution, name)
-                              if not installed(req, versions)})
-            extensions = extension_problems(name, versions)
+        custom = is_custom_policy(name, config)
+        if custom:
+            custom_policies.add(name)
+        if custom or config.__module__.startswith("lerobot.policies."):
+            # Only built-ins have LeRobot extras the executor can install.
+            missing = [] if custom else sorted({req.name for req in policy_requirements(distribution, name)
+                                                if not installed(req, versions)})
+            extensions = {} if custom else extension_problems(name, versions)
             if missing or extensions:
                 issue = extension_runtime_issue(name) if extensions else None
                 if issue is None:
@@ -442,6 +448,12 @@ def environment_catalog():
                 if switches:
                     trainable[name] = switches
 
+    # A failed plugin import can leave no registered class. Do not treat a
+    # statically listed but unavailable policy as an unchecked manual name.
+    for name in custom_policy_names_in_prefix(sys.prefix) - policies.keys():
+        policies[name] = False
+        issues[name] = "Installed policy plugin did not register with LeRobot."
+
     env_types = EnvConfig.get_known_choices()
     installable = benchmark_extras(distribution, env_types)
     benchmarks = {name: local_benchmark_ready(name, optional_requirements(distribution, extra), versions)
@@ -471,7 +483,8 @@ def environment_catalog():
     peft_requirements = optional_requirements(distribution, "peft")
     runtime = {extra: all(installed(req, versions) for req in optional_requirements(distribution, extra))
                for extra in LEROBOT_RUNTIME_EXTRAS}
-    return {**lineage, "policies": policies, "benchmarks": benchmarks, "plugins": plugins, "manual_benchmarks": manual,
+    return {**lineage, "policies": policies, "custom_policies": sorted(custom_policies),
+            "benchmarks": benchmarks, "plugins": plugins, "manual_benchmarks": manual,
             "manual_status": manual_status, "runtime": runtime, "split_robomme": split_robomme,
             "tinyvla_bridge": util.find_spec("lerobot_policy_tinyvla") is not None,
             "peft_ready": "peft" in versions and all(installed(req, versions) for req in peft_requirements),

@@ -8,8 +8,69 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from benchmarks import data_runtime_issue, environment_catalog, install_dependencies, libero_plus_issue, maniskill_numpy_issue, simulator_runtime_issue
-from manage import LeRobotEnvironments
+from manage import LeRobotEnvironments, choose_evaluation_environment
 from packaging.requirements import Requirement
+
+
+class CustomPolicyRuntimeTests(unittest.TestCase):
+    def test_native_factory_verifies_registered_plugins_without_installing_them(self):
+        from dataclasses import dataclass
+
+        @dataclass
+        class DemoConfig:
+            chunk_size: int = 4
+
+        DemoConfig.__module__ = "lerobot_policy_demo.configuration_demo"
+        choices = {"demo": DemoConfig, "broken": DemoConfig,
+                   "tinyvla": SimpleNamespace(__module__="lerobot_policy_tinyvla.configuration_tinyvla"),
+                   "unrelated": SimpleNamespace(__module__="another_package.configuration_demo"),
+                   "act": SimpleNamespace(__module__="lerobot.policies.act.configuration_act")}
+        def factory(name):
+            if name == "broken":
+                raise ModuleNotFoundError(name="missing_kernel")
+            return object()
+
+        modules = {
+            "lerobot": SimpleNamespace(), "lerobot.policies": SimpleNamespace(),
+            "lerobot.configs": SimpleNamespace(PreTrainedConfig=SimpleNamespace(get_known_choices=lambda: choices)),
+            "lerobot.envs.configs": SimpleNamespace(EnvConfig=SimpleNamespace(get_known_choices=lambda: {})),
+            "lerobot.policies.factory": SimpleNamespace(get_policy_class=factory),
+            "lerobot.utils.import_utils": SimpleNamespace(register_third_party_plugins=lambda: None),
+        }
+        with patch.dict(sys.modules, modules), patch("benchmarks.metadata.distribution"), \
+             patch("benchmarks.data_runtime_issue", return_value=None), \
+             patch("benchmarks.installed_versions", return_value={}), \
+             patch("benchmarks.optional_requirements", return_value=[]), \
+             patch("benchmarks.policy_requirements", return_value=[]) as extras, \
+             patch("benchmarks.extension_problems", return_value={}), \
+             patch("benchmarks.custom_policy_names_in_prefix", return_value={"act", "unregistered", "demo"}), \
+             patch("benchmarks.util.find_spec", return_value=object()):
+            catalog = environment_catalog()
+        self.assertEqual(catalog["custom_policies"], ["broken", "demo"])
+        self.assertEqual(catalog["policies"], {"act": True, "demo": True, "broken": False, "unregistered": False})
+        self.assertEqual(catalog["policy_fields"]["demo"], ["chunk_size"])
+        self.assertIn("missing_kernel", catalog["policy_issues"]["broken"])
+        self.assertIn("did not register", catalog["policy_issues"]["unregistered"])
+        self.assertTrue(catalog["tinyvla_bridge"])
+        self.assertEqual(catalog["policy_installable"], [])
+        self.assertEqual([call.args[1] for call in extras.call_args_list], ["act"])
+
+    def test_only_installed_environment_with_both_plugin_and_benchmark_is_selected(self):
+        envs = LeRobotEnvironments("conda", Path("."), "base", {"base", "plugin"})
+        envs.catalogs = {"base": {"policies": {}, "benchmarks": {"libero": True}},
+                         "plugin": {"policies": {"demo": True}, "custom_policies": ["demo"],
+                                    "benchmarks": {"libero": True}}}
+        with patch("manage.subprocess.run") as run:
+            self.assertEqual(envs.prepare("base", model="demo", benchmark="libero"), "plugin")
+            with patch("manage.choose", return_value="libero"), patch("builtins.print"):
+                for installed in (True, False):
+                    envs.catalogs["plugin"]["benchmarks"]["libero"] = installed
+                    self.assertEqual(choose_evaluation_environment(envs, "base", "demo", False),
+                                     ("libero", "plugin"))
+            envs.catalogs["plugin"]["policies"]["demo"] = False
+            with self.assertRaisesRegex(RuntimeError, "No Conda environment"):
+                envs.prepare("base", model="demo", benchmark="libero")
+            run.assert_not_called()
 
 
 class LiberoPlusRuntimeTests(unittest.TestCase):

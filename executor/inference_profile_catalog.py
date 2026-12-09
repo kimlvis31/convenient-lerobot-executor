@@ -87,18 +87,17 @@ POLICY_NAMES = tuple(sorted(COMPONENT_RULES))
 _QUEUED = frozenset(("diffusion", "multi_task_dit", "tdmpc", "vqbet"))
 
 
-def _check(policy_name):
-    if policy_name not in COMPONENT_RULES:
-        raise ValueError(f"No inspected inference profile for policy {policy_name!r}")
-
-
-def component_for(policy_name, parameter_name):
+def component_for(policy_name, parameter_name, descriptor=None):
     """Assign an exclusive component, retaining visible ownership of unknown weights."""
-    _check(policy_name)
     path = ".".join(part for part in parameter_name.split(".") if part != "_orig_mod")
     # PEFT model wrappers prepend base_model.model to the wrapped policy or inner model.
     path = path.removeprefix("base_model.model.").replace(".base_model.model.", ".")
-    for prefix, label in COMPONENT_RULES[policy_name]:
+    rules = COMPONENT_RULES.get(policy_name)
+    if rules is None:
+        components = (descriptor or {}).get("components", {})
+        rules = (COMPONENT_RULES[components] if isinstance(components, str)
+                 else sorted(components.items(), key=lambda item: -len(item[0])))
+    for prefix, label in rules:
         if path == prefix or path.startswith(prefix + "."):
             return label
     parts = path.split(".")
@@ -108,12 +107,12 @@ def component_for(policy_name, parameter_name):
 
 
 def process_boundary(policy_name):
-    _check(policy_name)
     return "external_worker" if policy_name == "tinyvla" else "in_process"
 
 
-def prediction_unit(policy_name):
-    _check(policy_name)
+def prediction_unit(policy_name, descriptor=None):
+    if policy_name not in COMPONENT_RULES and (descriptor or {}).get("prediction") != "action_chunk":
+        return "one fresh select_action call after reset"
     if policy_name == "gaussian_actor":
         return "one single-action prediction"
     if policy_name in _QUEUED:
@@ -121,10 +120,10 @@ def prediction_unit(policy_name):
     return "one fresh action-chunk prediction"
 
 
-def predict_once(policy_name, policy, batch):
+def predict_once(policy_name, policy, batch, descriptor=None):
     """Predict with a real processed observation. Caller resets native state before each sample."""
-    _check(policy_name)
-    if policy_name == "gaussian_actor" or policy_name in _QUEUED:
+    if (policy_name == "gaussian_actor" or policy_name in _QUEUED
+            or policy_name not in COMPONENT_RULES and (descriptor or {}).get("prediction") != "action_chunk"):
         return policy.select_action(dict(batch))
     return policy.predict_action_chunk(dict(batch))
 
@@ -135,7 +134,6 @@ def extra_parameter_roots(policy_name, policy):
     Resolve after warm-up, since LingBot-VA initializes its encoders lazily.
     No state mutation or double inclusion of the alias to the main streaming VAE.
     """
-    _check(policy_name)
     if policy_name == "flux3":
         vae = policy.frozen.video_vae
         yield "frozen.video_vae", getattr(vae, "module", vae)

@@ -27,6 +27,7 @@ from adapters import (
     SUITES,
     TASK_ID_BENCHMARKS,
     TRAINING_SWITCHES,
+    flag,
     load_adapters,
     native_checkpoint,
     native_peft_checkpoint,
@@ -530,6 +531,41 @@ def configure_policy_options(train, options, *, question="Policy Training Option
                 break
 
 
+def custom_policy_choices(model, catalog):
+    if model not in catalog.get("custom_policies", ()):
+        return {}
+    if not catalog.get("policies", {}).get(model):
+        reason = catalog.get("policy_issues", {}).get(model) or "The installed policy could not be loaded."
+        raise ValueError(f"{model}: {reason}")
+    from custom_policies import policy_options
+    return policy_options(model)
+
+
+def choose_custom_overrides(model, catalog, options):
+    if not options:
+        return {}
+    from custom_policies import validate_policy_options
+    values = {}
+    for name, spec in options.items():
+        label = spec.get("label", name.replace("_", " ").title())
+        value = choose(label, [(None, "Use Policy or Checkpoint Default"),
+                               *((item, str(item)) for item in spec["choices"])])
+        if value is not None:
+            values[name] = value
+    fields = catalog.get("policy_fields", {}).get(model)
+    return validate_policy_options(model, values, fields=fields)
+
+
+def custom_extra_flags(model, catalog, options):
+    values = choose_custom_overrides(model, catalog, options)
+    extra = extra_flags()
+    for name, value in values.items():
+        if any(token.startswith(f"--policy.{name}=") for token in extra):
+            raise ValueError(f"Specify policy.{name} once, in the menu or in Additional LeRobot Options.")
+        extra.append(flag(f"policy.{name}", value))
+    return extra
+
+
 def native_train(resume, inventory, model, catalog=None):
     if resume:
         print("Training Scope · Restore checkpoint settings")
@@ -557,9 +593,11 @@ def native_train(resume, inventory, model, catalog=None):
         policy_options = (catalog or {}).get("training_options", {}).get(model, {})
         if model == "fineart_vla" and train.get("policy_training", {}).get("train_expert_only"):
             policy_options = {key: value for key, value in policy_options.items() if key != "text_loss_weight"}
-        configure_policy_options(train, policy_options)
+        custom = custom_policy_choices(model, catalog or {})
+        configure_policy_options(train, {k: v for k, v in policy_options.items() if k not in custom})
     train.update(steps=number("Target Training Step Count", old_steps),
-                 save_freq=number("Checkpoint Interval in Steps", 100), extra=extra_flags())
+                 save_freq=number("Checkpoint Interval in Steps", 100))
+    train["extra"] = extra_flags() if resume else custom_extra_flags(model, catalog or {}, custom)
     return train
 
 
@@ -656,10 +694,12 @@ def eval_settings(model, tiny, train, inventory, env_type, catalog=None):
         options = (catalog or {}).get("evaluation_options", {}).get(model, {})
         reference = cfg.get("policy") or (train or {}).get("pretrained")
         configured = {"pretrained": reference}
-        configure_policy_options(configured, options, question="Policy Evaluation Options")
+        custom = custom_policy_choices(model, catalog or {})
+        configure_policy_options(configured, {k: v for k, v in options.items() if k not in custom},
+                                 question="Policy Evaluation Options")
         if "policy_options" in configured:
             cfg["policy_options"] = configured["policy_options"]
-    cfg["extra"] = extra_flags()
+    cfg["extra"] = extra_flags() if tiny else custom_extra_flags(model, catalog or {}, custom)
     return cfg
 
 
@@ -750,6 +790,7 @@ class LeRobotEnvironments:
         self.names = set(names)
         self.catalogs = {}
         self.listed_policies = None
+        self.listed_custom_policies = None
         self.simulators = {}
         self.simulator_issues = {}
         self.package_reports = {}
@@ -858,6 +899,12 @@ class LeRobotEnvironments:
             self.listed_policies = environment_policy_names(
                 self.conda, self.names | {self.preferred}, self.root)
         return self.listed_policies
+
+    def custom_policy_names(self):
+        if self.listed_custom_policies is None:
+            self.listed_custom_policies = environment_policy_names(
+                self.conda, self.names | {self.preferred}, self.root, custom_only=True)
+        return self.listed_custom_policies
 
     @staticmethod
     def available(catalogs):
@@ -1104,6 +1151,11 @@ def choose_evaluation_environment(environments, preferred, model, tiny):
                 print(issue)
         else:
             print("The executor will check for installable dependencies when the job starts.")
+    if not names:
+        # A missing native benchmark extra can be prepared later. Read the
+        # policy's evaluation fields from an environment that already has it.
+        names = [name for name, entry in eligible.items()
+                 if model in entry.get("custom_policies", ()) and kind in entry.get("benchmarks", {})]
     target = preferred if preferred in names or not names else names[0]
     print(f"Evaluation Conda Environment: {target}")
     return kind, target
@@ -1119,7 +1171,10 @@ def inference_profile_menu(inventory, root, conda, env_map, native_env, environm
 
     def settings():
         automatic = choose("Profiling Setup", [(True, "Use Automatic Defaults"), (False, "Use Custom Settings")])
-        model = choose("Policy to Profile", [(name, name) for name in sorted(POLICY_NAMES)], default=None)
+        plugins = set(environments.custom_policy_names()) - set(POLICY_NAMES)
+        models = [(name, name) for name in sorted(POLICY_NAMES)]
+        models.extend((name, f"{name} [Custom Policy]") for name in sorted(plugins))
+        model = choose("Policy to Profile", models, default=None)
         checkpoint = choose_model(inventory, model)
         preferred = native_env if model == "tinyvla" else env_map.get(model, native_env)
         if automatic:
@@ -1142,6 +1197,8 @@ def inference_profile_menu(inventory, root, conda, env_map, native_env, environm
             env = select_path("Policy Runtime Environment (Conda)", [(name, name) for name in
                               sorted(environments.names, key=lambda n: (n != preferred, n))],
                               default=preferred, convert=lambda name: name)
+            if model in plugins and model not in environments.catalog(env).get("custom_policies", ()):
+                raise ValueError(f"Custom policy {model} is not registered in {env}.")
             dataset = native_dataset(inventory, label="Observation Dataset")
             metadata = Path(dataset["dataset_root"]) / "selection.json"
             selected = read_json(metadata) if dataset["dataset_root"] and metadata.is_file() else {}
@@ -1167,6 +1224,13 @@ def inference_profile_menu(inventory, root, conda, env_map, native_env, environm
             worker.extend(["--device", device])
         if rename:
             worker.extend(["--rename-map", rename])
+        if model in plugins:
+            catalog = environments.catalog(env)
+            options = custom_policy_choices(model, catalog)
+            overrides = choose_custom_overrides(model, catalog, options)
+            if overrides:
+                worker.extend(["--policy-options", json.dumps(overrides)])
+                print(f"Policy Overrides: {json.dumps(overrides)}")
         if model == "tinyvla" and not automatic:
             tiny_python = ask("TinyVLA Worker Python Path (press Enter for automatic detection)", optional=True)
             if tiny_python:

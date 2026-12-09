@@ -23,6 +23,35 @@ class PolicyListingTests(unittest.TestCase):
                         f"@PreTrainedConfig.register_subclass({name!r})\nclass Configuration: pass\n",
                         encoding="utf-8")
 
+    def test_plugin_wheel_and_editable_declarations_are_read_without_imports(self):
+        with TemporaryDirectory() as directory:
+            prefix = Path(directory).resolve()
+            site = prefix / "Lib/site-packages"
+            self.configuration(site / "lerobot", "builtin")
+            for name in ("wheel", "editable", "tinyvla", "collision", "incorrect"):
+                package = f"lerobot_policy_{name}"
+                info = site / f"{package}-1.dist-info"
+                info.mkdir()
+                distribution = package if name != "incorrect" else "lerobot-policy-incorrect"
+                (info / "METADATA").write_text(f"Name: {distribution}\n", encoding="utf-8")
+                base = site
+                if name == "editable":
+                    source = prefix / "editable with spaces"
+                    (info / "direct_url.json").write_text(json.dumps({"url": source.as_uri(),
+                                                                     "dir_info": {"editable": True}}))
+                    base = source / "src"
+                folder = base / package
+                folder.mkdir(parents=True)
+                policy = "builtin" if name == "collision" else f"{name}_policy"
+                (folder / "__init__.py").write_text("raise RuntimeError('must not import')\n")
+                (folder / "configuration_demo.py").write_text(
+                    f"@PreTrainedConfig.register_subclass({policy!r})\nclass DemoConfig: pass\n")
+            session = LeRobotEnvironments("conda", prefix, "native", {"native"})
+            with patch("runner.environment_prefixes", return_value={"native": prefix}), \
+                 patch("manage.environment_catalog", side_effect=AssertionError("No runtime imports")):
+                self.assertEqual(session.custom_policy_names(), {"wheel_policy", "editable_policy"})
+                self.assertEqual(session.policy_names(), {"builtin", "wheel_policy", "editable_policy"})
+
     def test_regular_install_reads_registration_without_importing_the_configuration(self):
         with TemporaryDirectory() as directory:
             prefix = Path(directory)
