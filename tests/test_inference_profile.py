@@ -221,3 +221,71 @@ class ProfileBoundaryTests(unittest.TestCase):
         self.assertEqual(trace["status"], "unavailable", trace)
         self.assertIn("data_ptr", trace["reason"])
         self.assertIsNone(trace["total"]["used"])
+
+class ProfileMenuAndWorkerTests(unittest.TestCase):
+    def test_interactive_profile_runs_in_chosen_env_with_genuine_dataset_selection(self):
+        from contextlib import nullcontext, redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import json
+        import manage
+        from inventory import Inventory
+        from inference_profile_catalog import POLICY_NAMES
+        from inference_profile import parser
+
+        row = sorted(POLICY_NAMES).index("smolvla") + 1
+        report = {"policy": "smolvla", "checkpoint": "local/checkpoint", "dataset": "local/data",
+                  "dataset_episode": 886, "dataset_frame": 7, "unit": "chunk", "device": "cpu",
+                  "batch_size": 1, "timing": {"mean_ms": 2.5, "median_ms": 2.4, "p95_ms": 3,
+                                               "warmups": 1, "repeats": 4},
+                  "parameters": {"modules": {"vision": {"resident": 8, "used": 4}},
+                                 "total": {"resident": 8, "used": 4}}}
+        envs = SimpleNamespace(names={"robot"}, catalog=lambda _: {})
+        answers = ("5", str(row), "local/checkpoint", "1", "1", "local/data", "886", "7",
+                   "cpu", "", "1", "4", "6")
+        for code, line in [(0, "PROFILE_RESULT " + json.dumps(report)), (1, "Native error: camera missing")]:
+            with self.subTest(code=code):
+                child = SimpleNamespace(stdout=StringIO(line + "\n"), wait=lambda: code)
+                menu = StringIO()
+                with patch("sys.stdin", StringIO("\n".join(answers) + "\n")), redirect_stdout(menu),                      patch("process_lifecycle.owned_process", return_value=nullcontext(child)) as launch:
+                    result = manage.wizard({}, Inventory(), ROOT, conda="conda", native_env="robot",
+                                           environment_session=envs)
+                self.assertIsNone(result)
+                command = launch.call_args.args[0]
+                self.assertEqual(command[:5], ["conda", "run", "--no-capture-output", "-n", "robot"])
+                worker_index = command.index(str(ROOT / "executor" / "inference_profile.py"))
+                args = parser().parse_args(command[worker_index + 1:])
+                self.assertEqual((args.policy, args.checkpoint, args.dataset, args.episode, args.frame,
+                                  args.warmups, args.repeats, args.device),
+                                 ("smolvla", "local/checkpoint", "local/data", 886, 7, 1, 4, "cpu"))
+                self.assertEqual(launch.call_args.kwargs["cwd"], ROOT)
+                if code:
+                    self.assertIn("추론 프로파일 검사 실패\nNative error: camera missing", menu.getvalue())
+                else:
+                    self.assertIn("평균 2.500", menu.getvalue())
+                    self.assertIn("전체 | 8 | 4", menu.getvalue())
+
+    def test_profile_worker_compiles_actual_tinyvla_loader_in_memory(self):
+        import ast
+        import sys
+        from unittest.mock import patch
+        from inference_profile_tiny import build_profile_worker
+
+        source_dir = ROOT / "externals/TinyVLA"
+        source = (source_dir / "runtime/tinyvla_loader.py").read_text(encoding="utf-8")
+        path = source_dir / "lerobot_policy_tinyvla/src/lerobot_policy_tinyvla/worker_builder.py"
+        name = "lerobot_policy_tinyvla.worker_builder"
+        spec = importlib.util.spec_from_file_location(name, path)
+        builder = importlib.util.module_from_spec(spec)
+        exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), builder.__dict__)
+        original, digest = builder.build_worker(source)
+        with patch.dict(sys.modules, {name: builder}):
+            generated, got_digest = build_profile_worker(source)
+        self.assertEqual(digest, got_digest)
+        self.assertNotIn("from inference_profile_metrics import trace_inference", original)
+        compile(generated, "profile-worker", "exec")
+        calls = [node for node in ast.walk(ast.parse(generated)) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == "trace_inference"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([arg.id for arg in calls[0].args[:2]], ["model", "run_action_model"])
