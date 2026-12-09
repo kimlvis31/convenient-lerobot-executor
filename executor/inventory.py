@@ -64,7 +64,7 @@ def _add_default_checkpoints(result):
         if "default_checkpoint" not in entry:
             continue
         try:
-            path = default_checkpoint_path(entry["default_checkpoint"])
+            path = default_checkpoint_path(entry["default_checkpoint"], model)
             config = read_json(require(path / "config.json"))
             if not isinstance(config, dict) or config.get("type") != model:
                 raise ValueError(f"Expected config.json type {model!r} in {path}.")

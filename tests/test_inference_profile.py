@@ -587,6 +587,27 @@ class ProfileMenuAndWorkerTests(unittest.TestCase):
 
 
 class ExternalProfileTests(unittest.TestCase):
+    def test_private_checkpoint_must_stay_in_its_own_policy_folder(self):
+        from unittest.mock import patch
+        from custom_policies import default_checkpoint_path
+
+        folder = ROOT / "custom_models/demo"
+        export = folder / "checkpoints/base"
+        self.assertEqual(default_checkpoint_path(str(export), "demo"), export)
+        external = ROOT.parent / "external-export"
+        self.assertEqual(default_checkpoint_path(str(external), "demo"), external)
+        for invalid in (ROOT / "executor", ROOT / "custom_models", ROOT / "custom_models/other/base",
+                        folder / "../../executor", ROOT / "custom_models/.gitkeep"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                default_checkpoint_path(str(invalid), "demo")
+
+        original = Path.resolve
+        for target in (ROOT / "executor", ROOT / "custom_models/other", external):
+            def redirect(path):
+                return target if path == export else original(path)
+            with self.subTest(target=target), patch.object(Path, "resolve", redirect), self.assertRaises(ValueError):
+                default_checkpoint_path(str(export), "demo")
+
     def test_local_descriptor_is_data_only_and_cannot_override_builtins(self):
         import json
         import os

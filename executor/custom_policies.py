@@ -108,13 +108,21 @@ def load_custom_policies():
     return policies
 
 
-def default_checkpoint_path(value):
+def default_checkpoint_path(value, model=None):
     """Validate one optional inventory hint independently of other policies."""
     if not _text(value) or not Path(value).is_absolute():
         raise ValueError("default_checkpoint must be an absolute local directory path.")
-    path = Path(value).resolve()
-    if path.is_relative_to(Path(__file__).resolve().parents[1]):
-        raise ValueError("Keep default_checkpoint outside the convLexecutor checkout.")
+    checkout = Path(__file__).resolve().parents[1]
+    declared = Path(value)
+    path = declared.resolve()
+    if declared.is_relative_to(checkout) or path.is_relative_to(checkout):
+        if not model or not _NAME.fullmatch(model) or model in POLICY_NAMES:
+            raise ValueError("An in-checkout checkpoint requires a registered custom policy name.")
+        # Check both paths so a private folder link cannot redirect to tracked
+        # files, another policy's folder or an unrelated external directory.
+        private = checkout / "custom_models" / model
+        if not declared.is_relative_to(private) or not path.is_relative_to(private):
+            raise ValueError(f"Use {private} or an absolute path outside the checkout for default_checkpoint.")
     return path
 
 

@@ -6,6 +6,8 @@ build/
 .cache/
 .env
 
+/custom_models/*
+!/custom_models/.gitkeep
 /executor/log/
 /externals/.runtimes/
 /datasets/*
