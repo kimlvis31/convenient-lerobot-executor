@@ -45,6 +45,30 @@ def observation_batch(row, rename_map):
     return batch
 
 
+def load_native_policy(make_policy, **kwargs):
+    """Refuse a native loader's explicitly reported incomplete checkpoint."""
+    import logging
+
+    class MissingWeights(logging.Handler):
+        def emit(self, record):
+            message = record.getMessage()
+            if message.startswith("Missing key(s) when loading model:"):
+                self.missing = message
+
+    guard = MissingWeights(level=logging.WARNING)
+    guard.missing = ""
+    logger = logging.getLogger()
+    logger.addHandler(guard)
+    try:
+        policy = make_policy(**kwargs)
+    finally:
+        logger.removeHandler(guard)
+        guard.close()
+    if guard.missing:
+        raise ValueError(f"Checkpoint was not loaded completely; profile canceled. {guard.missing}")
+    return policy
+
+
 def prepare_profile(args):
     """Build native policy and real input. Call prepare() then infer() for a direct prediction."""
     from types import SimpleNamespace
@@ -76,7 +100,8 @@ def prepare_profile(args):
     missing = set(rename) - set(row)
     if missing:
         raise ValueError(f"Rename source not present in recorded frame: {sorted(missing)}")
-    observation_batch(row, rename)  # check collisions before running processors
+    if rename:
+        observation_batch(row, rename)  # check collisions before running processors
     raw = observation_batch(row, {})
     robot_type = getattr(data.meta, "robot_type", None)
     if isinstance(robot_type, str) and robot_type and "robot_type" not in raw:
@@ -102,7 +127,7 @@ def prepare_profile(args):
             cfg.device = args.device
         cfg.pretrained_path = args.checkpoint
         expected_outputs = dict(cfg.output_features or {})
-        policy = make_policy(cfg=cfg, ds_meta=data.meta, rename_map=rename)
+        policy = load_native_policy(make_policy, cfg=cfg, ds_meta=data.meta, rename_map=rename)
         if expected_outputs and expected_outputs != cfg.output_features:
             raise ValueError("Dataset action features do not match the checkpoint. Select a compatible dataset.")
         overrides = {"device_processor": {"device": str(cfg.device)}}
