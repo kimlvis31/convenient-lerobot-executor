@@ -223,7 +223,7 @@ def extra_flags():
 
 def select_path(question, options, default=None, optional=False, convert=path_value):
     if options:
-        choice = choose(question, options + [(None, "Enter a path manually")])
+        choice = choose(question, options + [(None, "Enter a Path Manually")])
         if choice is not None:
             return str(choice)
     return convert(ask(question, default, optional))
@@ -234,7 +234,7 @@ def choose_dataset(inventory, default=None, optional=False):
 
 
 def native_dataset(inventory):
-    options = [("", "Use a dataset repository"), *((path, str(path)) for path, _ in inventory.datasets)]
+    options = [("", "Use a Dataset Repository"), *((path, str(path)) for path, _ in inventory.datasets)]
     root = select_path("Training Dataset", options)
     if not root:
         return {"dataset": ask("Dataset Repository Name"), "dataset_root": ""}
@@ -251,7 +251,7 @@ def native_dataset(inventory):
 def choose_model(inventory, model, optional=False):
     options = [(p, model_location(inventory, p)) for p, kind in inventory.models if kind == model]
     if optional:
-        options.insert(0, ("", "Use the base model" if model == "tinyvla" else "Initialize a new model"))
+        options.insert(0, ("", "Use the Base Model" if model == "tinyvla" else "Initialize a New Model"))
     return select_path("Model Path or Repository Name" if model != "tinyvla" else "Model Directory", options,
                        optional=optional, convert=path_value if model == "tinyvla" else policy_value)
 
@@ -296,15 +296,15 @@ def tiny_train(warm, inventory, root):
             raise ValueError("The existing run must cover one task or all 40 tasks.")
     else:
         default_dataset = None
-        suite = choose("Training Suite", [(name, name) for name in SUITES] + [("all", "All 40 tasks across four suites")])
+        suite = choose("Training Suite", [(name, name) for name in SUITES] + [("all", "All 40 Tasks across Four Suites")])
         if suite != "all":
             train["task"] = [suite, number("Task ID", 1, 0, 9)]
         train["base_model"] = choose_model(inventory, "tinyvla", optional=True)
         train["selection"] = path_value(ask("Training Split File to Reuse (optional)", optional=True))
     train["dataset_root"] = choose_dataset(inventory, default_dataset or str(root / "datasets/libero"))
     scope = choose("Training Scope", [
-        ("head", "Train the action head"),
-        ("lora", "Train the action head and language-attention LoRA"),
+        ("head", "Train the Action Head"),
+        ("lora", "Train the Action Head and Language-Attention LoRA"),
     ])
     if scope == "lora":
         train["lora"] = {"rank": number("LoRA Rank", 16), "alpha": number("LoRA Alpha", 16),
@@ -332,7 +332,7 @@ def choose_policy(adapters, policies, inventory):
     if not policies:
         print("\nCould not read the LeRobot model list. You can enter a model name manually.")
     entries = [(("native", model), f"{native} {model}") for model in sorted(policies)]
-    entries.append((("native", ""), f"{native} Enter a model name manually"))
+    entries.append((("native", ""), f"{native} Enter a Model Name Manually"))
     entries += [((key, key), f"{external} {adapters[key].label}") for key in sorted(adapters) if key != "native"]
     local = {kind for _, kind in inventory.models}
     reasons = {value: "No Local Checkpoint" for value, _ in entries if value[1] and value[1] not in local}
@@ -352,13 +352,13 @@ def component_scopes(model, fields, pretrained=None):
         return []
     if "train_mode_vlm" in fields:
         choices = [
-            ({"train_mode_vlm": "fft", "freeze_embedding": False}, "Action expert + full vision-language model"),
-            ({"train_mode_vlm": "fft", "freeze_embedding": True}, "Action expert + vision-language model (embeddings frozen)"),
-            ({"train_mode_vlm": "lora"}, "Action expert + vision-language LoRA"),
+            ({"train_mode_vlm": "fft", "freeze_embedding": False}, "Action Expert + Full Vision-Language Model"),
+            ({"train_mode_vlm": "fft", "freeze_embedding": True}, "Action Expert + Vision-Language Model (Embeddings Frozen)"),
+            ({"train_mode_vlm": "lora"}, "Action Expert + Vision-Language LoRA"),
         ]
         checkpoint = Path(pretrained or ".") / "config.json"
         if not pretrained or (checkpoint.is_file() and read_json(checkpoint).get("action_mode", "continuous") == "continuous"):
-            choices.append(({"train_mode_vlm": "freeze"}, "Action expert only"))
+            choices.append(({"train_mode_vlm": "freeze"}, "Action Expert Only"))
         if "freeze_embedding" not in fields:
             choices = [(scope, label) for scope, label in choices if not scope.get("freeze_embedding")]
             for scope, _ in choices:
@@ -381,12 +381,12 @@ def component_scopes(model, fields, pretrained=None):
             continue
 
         if expert:
-            title = "Action expert"
+            title = "Action Expert"
             if model == "fineart_vla":
-                title += " (flow loss only)"
+                title += " (Flow Loss Only)"
         elif "train_expert_only" in scope:
-            title = ("Action expert + non-vision backbone" if scope.get("freeze_vision_encoder")
-                     else "Action expert + full backbone")
+            title = ("Action Expert + Non-Vision Backbone" if scope.get("freeze_vision_encoder")
+                     else "Action Expert + Full Backbone")
         else:
             title = ""
         labels = [title] if title else []
@@ -395,26 +395,26 @@ def component_scopes(model, fields, pretrained=None):
                 continue
             if field == "unfreeze_vision_merger" and scope.get("freeze_vision_backbone") is False:
                 continue
-            component = TRAINING_SWITCHES[field]
+            component = TRAINING_SWITCHES[field].title()
             if value == "partial":
-                labels.append(f"{component} top layers trained")
+                labels.append(f"{component} Top Layers Trained")
             else:
                 trained = not value if field.startswith("freeze_") else value
-                labels.append(f"{component} {'trained' if trained else 'frozen'}")
+                labels.append(f"{component} {'Trained' if trained else 'Frozen'}")
         combinations.append((scope, " · ".join(labels)))
     return combinations
 
 
 def configure_training_scope(train, model, catalog):
     fields = catalog.get("training", {}).get(model, ())
-    scopes = [({}, "Use policy or checkpoint defaults"), *component_scopes(model, fields, train.get("pretrained"))]
+    scopes = [({}, "Use Policy or Checkpoint Defaults"), *component_scopes(model, fields, train.get("pretrained"))]
     peft = bool(train.get("pretrained") and model in catalog.get("peft_policies", ()))
     if len(scopes) == 1 and not peft:
         print("Training Scope · Policy or checkpoint defaults")
         return
     options = [(index, label) for index, (_, label) in enumerate(scopes)]
     if peft:
-        options.append(("lora", "LoRA adapters with checkpoint training scope"))
+        options.append(("lora", "LoRA Adapters with Checkpoint Training Scope"))
     choice = choose("Training Scope", options)
     if choice != "lora":
         scope = scopes[choice][0]
@@ -481,7 +481,7 @@ def configure_policy_options(train, options, *, question="Policy Training Option
     labels = {name: options[name].get("label", inference_labels.get(name, name.replace("_", " ").title().replace("Lora", "LoRA")))
               for name in sorted(options)}
     while True:
-        selection = choose(question, [("", "Finish / keep other defaults"), *[
+        selection = choose(question, [("", "Finish / Keep Other Defaults"), *[
             (name, f"{label} [{values.get(name, options[name]['default'])}]") for name, label in labels.items()
         ]])
         if not selection:
@@ -592,8 +592,8 @@ def evaluation_suites(train, tiny):
     task = train.get("task") if tiny and train else None
     defaults = [task[0]] if task else list(SUITES) if tiny and train else ["libero_object"]
     options = [(name, name) for name in SUITES] + [
-        ("all", "All four standard LIBERO suites"),
-        ("manual", "Enter suite names manually"),
+        ("all", "All Four Standard LIBERO Suites"),
+        ("manual", "Enter Suite Names Manually"),
     ]
     default = SUITES.index(defaults[0]) + 1 if len(defaults) == 1 else len(SUITES) + 1
     choice = choose("Evaluation Suite", options, default=default)
@@ -644,8 +644,8 @@ def eval_settings(model, tiny, train, inventory, env_type, catalog=None):
         cfg["episode_length"] = number("Episode Length (maximum control steps, 0 uses benchmark default)", 0, 0)
     if env_type == "robomme" and not tiny:
         cfg["robomme_runtime"] = choose("RoboMME Runtime", [
-            ("auto", "Use an existing compatible native LeRobot environment"),
-            ("shared", "Require a combined policy and simulator environment"),
+            ("auto", "Use an Existing Compatible Native LeRobot Environment"),
+            ("shared", "Require a Combined Policy and Simulator Environment"),
         ])
     if env_type in LIBERO_BENCHMARKS:
         cfg.update(control="relative" if tiny else ask("Control Mode", "absolute" if model == "xvla" else "relative"),
@@ -1066,7 +1066,7 @@ def choose_evaluation_environment(environments, preferred, model, tiny):
     installed = environments.available(catalogs)
     installable = {kind for catalog in catalogs.values() for kind in catalog.get("benchmarks", {})}
     manual = {kind for catalog in catalogs.values() for kind in catalog.get("manual_benchmarks", ())}
-    options = ([("libero", "LIBERO (supported by TinyVLA)")] if tiny
+    options = ([("libero", "LIBERO (Supported by TinyVLA)")] if tiny
                else benchmark_options(installable | installed.keys() | manual))
     task_adapters = {kind for kind, _ in options if stock_evaluation_issue(kind)} if not tiny else set()
     available = {kind: names for kind, names in available.items() if kind not in task_adapters}
@@ -1080,7 +1080,7 @@ def choose_evaluation_environment(environments, preferred, model, tiny):
     options = [(kind, f"{label} [{', '.join(available[kind])}]" if kind in available else label)
                for kind, label in options]
     if not tiny:
-        options.append(("manual", "Enter a LeRobot environment type"))
+        options.append(("manual", "Enter a LeRobot Environment Type"))
     default = next((index for index, (kind, _) in enumerate(options, 1) if kind in available), None)
     kind = choose("Evaluation Benchmark", options, default=default, unavailable=missing, reasons=reasons)
     if kind == "manual":
@@ -1164,7 +1164,7 @@ def inference_profile_menu(inventory, root, conda, env_map, native_env, environm
                 print(line.rstrip(), flush=True)
         code = child.wait()
     if code or result is None:
-        display.notice("추론 프로파일 검사 실패\n" + "\n".join(tail))
+        display.notice("Model Profiling 실패\n" + "\n".join(tail))
         return
     from inference_profile import format_report
     display.notice(format_report(result))
@@ -1194,17 +1194,17 @@ def wizard(adapters, inventory, root, conda=None, native_env="lerobot", *,
         show_inventory(display, inventory, environments.names)
         while True:
             display.show()
-            actions = [("new", "Configure a new job")]
+            actions = [("new", "Configure a New Job")]
             if inventory.settings:
-                actions.append(("reuse", "Reuse settings from a previous run"))
-            actions.append(("import", "Import a job queue script"))
+                actions.append(("reuse", "Reuse Settings from a Previous Run"))
+            actions.append(("import", "Import a Job Queue Script"))
             if inventory.results:
-                actions.append(("results", "View existing results"))
+                actions.append(("results", "View Existing Results"))
             if allow_changes:
-                actions.extend((("evaluation", "Delete all evaluation results"),
-                                ("training", "Delete all training results")))
+                actions.extend((("evaluation", "Delete All Evaluation Results"),
+                                ("training", "Delete All Training Results")))
             if conda and allow_changes:
-                actions.append(("profile", "추론 프로파일 검사"))
+                actions.append(("profile", "Model Profiling"))
             actions.append(("quit", "Exit"))
             action = choose("What Would You Like to Do?", actions, blank_before=False)
             if action == "quit":
@@ -1310,8 +1310,8 @@ def configure_job(adapters, inventory, root, policies, training_catalog, evaluat
         if tiny:
             print("\nTraining benchmark · LIBERO")
             method = choose("Continuation Method", [
-                ("resume", "Resume from a training checkpoint"),
-                ("warm", "Start training with existing action-head weights"),
+                ("resume", "Resume from a Training Checkpoint"),
+                ("warm", "Start Training with Existing Action-Head Weights"),
             ]) if continuation else "new"
             if method == "resume":
                 print("Training Scope · Restore checkpoint settings")

@@ -25,7 +25,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(len({component_for("smolvla", name) for name in names}), 3)
 
     def test_opt_in_menu_is_present(self):
-        self.assertIn("추론 프로파일 검사", (ROOT / "executor/manage.py").read_text(encoding="utf-8"))
+        self.assertIn("Model Profiling", (ROOT / "executor/manage.py").read_text(encoding="utf-8"))
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch unavailable")
@@ -261,7 +261,7 @@ class ProfileMenuAndWorkerTests(unittest.TestCase):
                                  ("smolvla", "local/checkpoint", "local/data", 886, 7, 1, 4, "cpu"))
                 self.assertEqual(launch.call_args.kwargs["cwd"], ROOT)
                 if code:
-                    self.assertIn("추론 프로파일 검사 실패\nNative error: camera missing", menu.getvalue())
+                    self.assertIn("Model Profiling 실패\nNative error: camera missing", menu.getvalue())
                 else:
                     self.assertIn("평균 2.500", menu.getvalue())
                     self.assertIn("전체 | 8 | 4", menu.getvalue())

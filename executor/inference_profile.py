@@ -251,7 +251,7 @@ def format_report(result):
     p = result["parameters"]
     def fmt(n):
         return f"{n:,}" if isinstance(n, int) else "미측정"
-    rows = ["추론 프로파일 검사", f"{result['policy']} · {result['checkpoint']}",
+    rows = ["Model Profiling", f"{result['policy']} · {result['checkpoint']}",
             f"관측 {result['dataset']} · 에피소드 {result.get('dataset_episode')} · 프레임 {result['dataset_frame']}",
             f"측정 단위 {result['unit']} · 배치 {result['batch_size']} · 장치 {result['device']}",
             f"평균 {t['mean_ms']:.3f} ms · 중앙값 {t['median_ms']:.3f} ms · 95백분위 {t['p95_ms']:.3f} ms",

@@ -87,7 +87,7 @@ python -B ~/convLexecutor/executor/manage.py \
 
 업데이트 후 생성된 예제의 재개 상태가 소스 검사와 맞지 않으면 기존 모델과 사용자 학습 상태를 보존하고 새 `--checkpoint-root` 위치에 예제를 준비한 뒤, [임시 생성·검증 안내](externals/TinyVLA/README.md#regenerate-source-bound-example-resume-states)에 따라 확인된 생성 예제만 교체합니다.
 
-직접 설정하려면 `manage.py`를 실행하고 **Configure a new job**을 선택합니다. 한 목록에서 모델을 고르고 평가 벤치마크나 LIBERO(Lifelong Learning Benchmark on Robot Manipulation, 로봇 조작 평생학습 벤치마크) 스위트를 선택합니다. Enter를 누르면 표시된 기본값이 적용됩니다. 준비된 작업 큐를 실행하려면 **Import a job queue script**를 선택합니다. [예제 설정](scripts/example_script.py)
+직접 설정하려면 `manage.py`를 실행하고 **Configure a New Job**을 선택합니다. 한 목록에서 모델을 고르고 평가 벤치마크나 LIBERO(Lifelong Learning Benchmark on Robot Manipulation, 로봇 조작 평생학습 벤치마크) 스위트를 선택합니다. Enter를 누르면 표시된 기본값이 적용됩니다. 준비된 작업 큐를 실행하려면 **Import a Job Queue Script**를 선택합니다. [예제 설정](scripts/example_script.py)
 
 작업을 시작하면 convLexecutor가 선택한 모델과 벤치마크를 함께 실행할 수 있는 Conda 환경을 찾아 재사용합니다. π 계열의 SentencePiece처럼 현재 LeRobot 버전이 선언한 패키지가 빠져 있으면 필요한 것만 설치합니다. 기존 버전을 유지한 상태에서 의존성이 충돌하면 별도 환경을 만듭니다. 관리자가 설치 명세를 제공하는 소스형 벤치마크는 실행을 확정한 작업에서 처음 필요할 때 자동으로 준비합니다. 미리보기에서는 설치하지 않습니다. 여전히 **Manual Setup**이 필요한 벤치마크에는 부족한 실행 조건을 표시하며, 설치된 LeRobot 환경 플러그인은 자동으로 조회합니다. 체크포인트는 작업 설정에서 선택합니다. PushT와 ALOHA는 작업 하나당 태스크 하나를 평가합니다. 배치 추론은 유지하고 시뮬레이터 단계는 기본적으로 동기 실행합니다. Meta-World는 시뮬레이터의 기본 에피소드 길이를 사용합니다.
 
@@ -103,7 +103,7 @@ python -B ~/convLexecutor/executor/manage.py \
 
 공개된 `lerobot/FineART-VLA-subtask-midtrained` 체크포인트와 기본 양팔 환경(`aloha`)을 함께 선택하면 Settings에 확인된 관절·제어 차이를 안내합니다. 체크포인트는 팔마다 팔 관절 5개와 그리퍼 값 2개를, 기본 양팔 환경은 팔 관절 6개와 정규화한 그리퍼 값 1개를 사용합니다. 양쪽 모두 14개 값이어도 관절 순서·단위·제어 의미가 같다는 뜻은 아니며 카메라 이름 변경만으로 해결되지 않습니다. 해당 환경에 맞게 추가 학습한 체크포인트나 의미가 일치하는 태스크 어댑터를 사용해야 합니다. 이 안내는 확인한 공개 체크포인트와 기본 환경의 조합에 해당하며, 별도 학습한 체크포인트나 사용자 환경을 일괄 금지하지 않습니다. [공개 FineART 체크포인트](https://huggingface.co/lerobot/FineART-VLA-subtask-midtrained)
 
-로컬 학습 데이터셋은 폴더를 선택하면 됩니다. `selection.json`에 저장소 이름과 학습 에피소드 목록이 있으면 자동으로 사용합니다. TinyVLA는 로컬 학습 분할의 태스크가 선택한 태스크와 일치하면 해당 분할을 자동으로 사용합니다. **Use a dataset repository**를 고르면 Hugging Face 저장소 이름을 입력합니다.
+로컬 학습 데이터셋은 폴더를 선택하면 됩니다. `selection.json`에 저장소 이름과 학습 에피소드 목록이 있으면 자동으로 사용합니다. TinyVLA는 로컬 학습 분할의 태스크가 선택한 태스크와 일치하면 해당 분할을 자동으로 사용합니다. **Use a Dataset Repository**를 고르면 Hugging Face 저장소 이름을 입력합니다.
 
 정책 목록은 로컬 체크포인트가 없는 모델을 흐리게 표시합니다. Hugging Face 캐시도 로컬에 포함합니다. 평가에는 선택한 벤치마크에 맞는 체크포인트를 사용합니다. LeRobot 모델은 현재 버전의 정책 설정이 지원하는 학습 범위와 LoRA(Low-Rank Adaptation, 저랭크 적응), 학습 옵션을 보여줍니다. TinyVLA는 행동 헤드만 학습하거나 행동 헤드와 언어 어텐션에 LoRA(Low-Rank Adaptation, 저랭크 적응)를 함께 적용할 수 있습니다. 정확한 재개는 기존 설정과 옵티마이저 상태를 복원합니다.
 
@@ -133,9 +133,9 @@ Linux x86-64와 LeRobot 0.6.2에서 네 소스 벤치마크 모두 새 환경 �
 
 [27개 정책 검증 표](tests/reports/model-audit-2026-11-23.md)에 선택지 전달 검사, 실제 짧은 학습·평가·재개, 장비·접근 조건과 검증 자산 정리 결과를 기록했습니다. 이는 기능 연결 검사이며 정책 성능 검증이 아닙니다. 원본 LeRobot·모델 소스 파일은 보존합니다. 실행기 자식 프로세스의 임시 호환 처리는 실행 중 로딩·장치 배치·평가 보조 동작을 조정할 수 있습니다.
 
-## 추론 프로파일 검사
+## Model Profiling
 
-기존 Conda 환경에서 관리자의 **추론 프로파일 검사**를 선택합니다. 정책과 체크포인트, 실제 관측을 담은 호환 LeRobot 데이터셋, 에피소드와 프레임을 지정합니다. 기본값은 배치 1개, 워밍업 3회, 측정 10회입니다. 결과에는 모듈별 보유·참여 파라미터, 중복을 제거한 전체, 1회 평균·중앙값·95백분위 시간이 표시됩니다. [모델별 측정 안내](INFERENCE_PROFILE.md)에서 각 모델의 측정 단위를 확인할 수 있습니다.
+기존 Conda 환경에서 관리자의 **Model Profiling**를 선택합니다. 정책과 체크포인트, 실제 관측을 담은 호환 LeRobot 데이터셋, 에피소드와 프레임을 지정합니다. 기본값은 배치 1개, 워밍업 3회, 측정 10회입니다. 결과에는 모듈별 보유·참여 파라미터, 중복을 제거한 전체, 1회 평균·중앙값·95백분위 시간이 표시됩니다. [모델별 측정 안내](INFERENCE_PROFILE.md)에서 각 모델의 측정 단위를 확인할 수 있습니다.
 
 선택한 정책을 사용할 수 있는 환경에서 직접 실행할 수도 있습니다. 에피소드를 지정하면 프레임은 해당 에피소드 안의 위치입니다. 로컬 데이터셋에 일부 에피소드만 보존한 경우 원래 에피소드 번호를 지정하세요. 체크포인트와 다른 관측 키는 `--rename-map`으로 명시할 수 있습니다.
 

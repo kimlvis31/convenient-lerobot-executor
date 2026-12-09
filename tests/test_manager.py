@@ -459,7 +459,7 @@ class ManagerTests(unittest.TestCase):
              patch("manage.configure_job", side_effect=jobs), \
              contextlib.redirect_stdout(io.StringIO()) as menu:
             settings = wizard(load_adapters([]), Inventory(), self.root)
-        self.assertIn("<Questions>\n  1. Configure a new job", menu.getvalue())
+        self.assertIn("<Questions>\n  1. Configure a New Job", menu.getvalue())
         self.assertIn("What Would You Like to Do?", menu.getvalue())
         self.assertIn("[Job 1]", menu.getvalue())
         self.assertIn("<Questions>\n[Job 2]\n", menu.getvalue())
@@ -646,8 +646,8 @@ class ManagerTests(unittest.TestCase):
         marker.touch()
         with patch("sys.stdin", io.StringIO("3\n\n5\n")), contextlib.redirect_stdout(io.StringIO()) as menu:
             self.assertIsNone(wizard(load_adapters([]), Inventory(), self.root))
-        self.assertIn("Delete all evaluation results", menu.getvalue())
-        self.assertIn("Delete all training results", menu.getvalue())
+        self.assertIn("Delete All Evaluation Results", menu.getvalue())
+        self.assertIn("Delete All Training Results", menu.getvalue())
         self.assertIn("Deletion Canceled.", menu.getvalue())
         self.assertTrue(paths["evaluation"].is_dir())
         with patch("sys.stdin", io.StringIO("3\nB\n5\n")), contextlib.redirect_stdout(io.StringIO()) as menu:
@@ -960,7 +960,7 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(rows[0].startswith("1. [LeRobot Native] act"))
         self.assertTrue(rows[0].endswith("[51.7 M]"))
         self.assertTrue(rows[1].endswith("[879.7 M] <No Local Checkpoint>"))
-        self.assertIn("3. [LeRobot Native] Enter a model name manually", rows[2])
+        self.assertIn("3. [LeRobot Native] Enter a Model Name Manually", rows[2])
         self.assertTrue(rows[3].endswith("TinyVLA   [740.4 M]"))
         self.assertEqual(rows[0].index("act"), rows[1].index("xvla"))
         self.assertEqual(rows[0].index("[51.7 M]"), rows[1].index("[879.7 M]"))
@@ -1425,8 +1425,8 @@ class ManagerTests(unittest.TestCase):
         with patch("sys.stdin", io.StringIO("2\n")), contextlib.redirect_stdout(io.StringIO()) as menu:
             configure_training_scope({}, "smolvla", {"training": {"smolvla": fields}})
         self.assertEqual(menu.getvalue().count("Training Scope"), 1)
-        self.assertIn("State projection trained", menu.getvalue())
-        self.assertIn("State projection frozen", menu.getvalue())
+        self.assertIn("State Projection Trained", menu.getvalue())
+        self.assertIn("State Projection Frozen", menu.getvalue())
 
     def test_only_required_scope_arguments_are_marked_as_automatic(self):
         job = sample_settings()
