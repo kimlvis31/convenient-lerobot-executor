@@ -69,13 +69,65 @@ def load_native_policy(make_policy, **kwargs):
     return policy
 
 
+def checkpoint_loader_inputs(cfg, observed_features, rename):
+    """Keep saved output dimensions; a recorded action label is never an inference input."""
+    def shape_map(values):
+        return {name: tuple(value.shape) for name, value in values.items()}
+    expected = shape_map(cfg.output_features or {})
+    labels = shape_map({k: v for k, v in observed_features.items() if v.type.value == "ACTION"})
+    obs = {k: v for k, v in observed_features.items() if k.startswith("observation.")}
+    mapped = {rename.get(k, k): v for k, v in obs.items()}
+    notices = []
+    for key, ft in (cfg.input_features or {}).items():
+        if ft.type.value not in {"STATE", "ENV"}:
+            continue
+        if key not in mapped:
+            notices.append(f"Recorded input {key} is absent. Check the checkpoint processor and observation key mapping.")
+        elif tuple(mapped[key].shape) != tuple(ft.shape):
+            notices.append(f"{key}: recorded shape {tuple(mapped[key].shape)}, checkpoint shape {tuple(ft.shape)}. "
+                           "Only the native processor/policy may transform this observation. "
+                           "This timing does not validate the robot state representation.")
+    different = bool(expected) and expected != labels
+    if different:
+        notices.append(f"Checkpoint output {expected} preserved. Recorded labels {labels} are excluded from inference.")
+    return different, obs, notices
+
+
+def load_observation_policy(cfg, data_meta, rename):
+    from lerobot.policies.factory import get_policy_class, make_policy
+    from lerobot.utils.feature_utils import dataset_to_policy_features
+
+    observed = dataset_to_policy_features(data_meta.features)
+    different, obs, notices = checkpoint_loader_inputs(cfg, observed, rename)
+    saved_outputs = {k: tuple(v.shape) for k, v in (cfg.output_features or {}).items()}
+    if not different:
+        policy = load_native_policy(make_policy, cfg=cfg, ds_meta=data_meta, rename_map=rename)
+    elif cfg.use_peft:
+        # Preserve LeRobot's base revision and adapter resolution exactly as in native eval.
+        # This provides real observed feature descriptors only; no environment is created.
+        from lerobot.envs.configs import HubEnvConfig
+        schema = HubEnvConfig(features=obs, features_map={key: key for key in obs})
+        policy = load_native_policy(make_policy, cfg=cfg, env_cfg=schema, rename_map=rename)
+    else:
+        from lerobot.policies.utils import validate_visual_features_consistency
+        if not rename:
+            validate_visual_features_consistency(cfg, obs)
+        policy = load_native_policy(get_policy_class(cfg.type).from_pretrained,
+                                    pretrained_name_or_path=cfg.pretrained_path, config=cfg,
+                                    revision=cfg.pretrained_revision)
+        policy.to(cfg.device)
+    if saved_outputs and {k: tuple(v.shape) for k, v in cfg.output_features.items()} != saved_outputs:
+        raise ValueError("The native loader changed the checkpoint output shape; profile canceled.")
+    return policy, different, notices
+
+
 def prepare_profile(args):
     """Build native policy and real input. Call prepare() then infer() for a direct prediction."""
     from types import SimpleNamespace
     import torch
     from lerobot.configs import PreTrainedConfig
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
-    from lerobot.policies.factory import make_policy, make_pre_post_processors
+    from lerobot.policies.factory import make_pre_post_processors
     from lerobot.utils.import_utils import register_third_party_plugins
     from lerobot.utils.random_utils import set_seed
     from inference_profile_catalog import POLICY_NAMES, predict_once
@@ -103,6 +155,7 @@ def prepare_profile(args):
     if rename:
         observation_batch(row, rename)  # check collisions before running processors
     raw = observation_batch(row, {})
+    notices = []
     robot_type = getattr(data.meta, "robot_type", None)
     if isinstance(robot_type, str) and robot_type and "robot_type" not in raw:
         raw["robot_type"] = [robot_type]
@@ -126,15 +179,13 @@ def prepare_profile(args):
         if args.device:
             cfg.device = args.device
         cfg.pretrained_path = args.checkpoint
-        expected_outputs = dict(cfg.output_features or {})
-        policy = load_native_policy(make_policy, cfg=cfg, ds_meta=data.meta, rename_map=rename)
-        if expected_outputs and expected_outputs != cfg.output_features:
-            raise ValueError("Dataset action features do not match the checkpoint. Select a compatible dataset.")
+        policy, different_labels, notices = load_observation_policy(cfg, data.meta, rename)
         overrides = {"device_processor": {"device": str(cfg.device)}}
         if rename:
             overrides["rename_observations_processor"] = {"rename_map": rename}
+        processor_data = {} if different_labels else {"dataset_stats": data.meta.stats, "dataset_meta": data.meta}
         preprocessor, _ = make_pre_post_processors(policy_cfg=cfg, pretrained_path=args.checkpoint,
-            preprocessor_overrides=overrides, dataset_stats=data.meta.stats, dataset_meta=data.meta)
+            preprocessor_overrides=overrides, **processor_data)
     policy.eval()
     holder = {}
     def prepare():
@@ -154,7 +205,8 @@ def prepare_profile(args):
         with torch.no_grad(), ctx:
             return predict_once(args.policy, policy, holder["batch"])
 
-    return SimpleNamespace(policy=policy, prepare=prepare, infer=infer, holder=holder, cfg=cfg, rename=rename)
+    return SimpleNamespace(policy=policy, prepare=prepare, infer=infer, holder=holder, cfg=cfg,
+                           rename=rename, input_notices=notices)
 
 
 def profile(args):
@@ -184,7 +236,7 @@ def profile(args):
                    "device": str(cfg.device), "torch_version": str(torch.__version__),
                    "lerobot_version": version("lerobot"), "unit": prediction_unit(args.policy),
                    "input_scope": "one recorded observation, fresh episode, preprocessing outside timer",
-                   "rename_map": runtime.rename})
+                   "rename_map": runtime.rename, "input_notices": runtime.input_notices})
     if args.policy == "smolvla":
         core = policy.model.vlm_with_expert
         result["layers"] = {"text": len(core.get_vlm_model().text_model.layers), "action_expert": len(core.lm_expert.layers)}
@@ -209,6 +261,7 @@ def format_report(result):
         rows.append(f"  {name} | {fmt(counts['resident'])} | {fmt(counts['used'])}")
     rows.append(f"  전체 | {fmt(p['total']['resident'])} | {fmt(p['total']['used'])}")
     rows.append("한 번의 추론에서 연산에 참여한 가중치 텐서의 전체 원소 수입니다. 공유·반복 사용은 한 번만 셉니다.")
+    rows.extend(result.get("input_notices", ()))
     if result.get("layers"):
         rows.append(f"텍스트 층 {result['layers']['text']}개 · 행동 예측 층 {result['layers']['action_expert']}개")
     if p.get("reason"):

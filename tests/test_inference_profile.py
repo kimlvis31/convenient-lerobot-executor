@@ -317,3 +317,51 @@ class ProfileMenuAndWorkerTests(unittest.TestCase):
         self.assertEqual(result["proxy_torch_version"], "proxy-version")
         self.assertIn("worker RNG advances", result["timing"]["sampling"])
         self.assertIn("model loading", result["timing"]["method"])
+
+    def test_checkpoint_action_dimensions_are_preserved_with_real_observation_schema(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from inference_profile import load_observation_policy
+
+        def feature(kind, size):
+            return SimpleNamespace(type=SimpleNamespace(value=kind), shape=(size,))
+        obs = feature("STATE", 8)
+        labels = feature("ACTION", 7)
+        meta = SimpleNamespace(features={"observation.state": obs, "action": labels})
+        for adapter, width in ((False, 20), (True, 20), (False, 7)):
+            with self.subTest(adapter=adapter, action_width=width):
+                cfg = SimpleNamespace(type="xvla", pretrained_path="checkpoint",
+                                      pretrained_revision="saved-revision", device="cpu", use_peft=adapter,
+                                      input_features={"observation.state": feature("STATE", 9)},
+                                      output_features={"action": feature("ACTION", width)})
+                policy = MagicMock()
+                policy_cls = MagicMock()
+                policy_cls.from_pretrained.return_value = policy
+                factory = MagicMock()
+                factory.make_policy.return_value = policy
+                factory.get_policy_class.return_value = policy_cls
+                modules = {"lerobot.policies.factory": factory,
+                           "lerobot.policies.utils": MagicMock(),
+                           "lerobot.utils.feature_utils": SimpleNamespace(dataset_to_policy_features=lambda f: f),
+                           "lerobot.envs.configs": SimpleNamespace(HubEnvConfig=SimpleNamespace)}
+                with patch.dict(sys.modules, modules):
+                    loaded, different, notices = load_observation_policy(cfg, meta, {})
+                self.assertIs(loaded, policy)
+                self.assertEqual(different, width != 7)
+                self.assertEqual(cfg.output_features["action"].shape, (width,))
+                self.assertTrue(any("recorded shape (8,)" in notice for notice in notices))
+                if width == 7:
+                    factory.make_policy.assert_called_once_with(cfg=cfg, ds_meta=meta, rename_map={})
+                elif adapter:
+                    policy_cls.from_pretrained.assert_not_called()
+                    call = factory.make_policy.call_args.kwargs
+                    self.assertIs(call["cfg"], cfg)
+                    self.assertNotIn("ds_meta", call)
+                    self.assertEqual(call["env_cfg"].features, {"observation.state": obs})
+                    self.assertEqual(call["env_cfg"].features_map, {"observation.state": "observation.state"})
+                else:
+                    factory.make_policy.assert_not_called()
+                    policy_cls.from_pretrained.assert_called_once_with(pretrained_name_or_path="checkpoint",
+                                                                       config=cfg, revision="saved-revision")
+                    policy.to.assert_called_once_with("cpu")
