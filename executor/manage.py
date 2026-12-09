@@ -233,9 +233,9 @@ def choose_dataset(inventory, default=None, optional=False):
     return select_path("Training Dataset Directory", [(p, str(p)) for p, _ in inventory.datasets], default, optional)
 
 
-def native_dataset(inventory):
+def native_dataset(inventory, *, label="Training Dataset"):
     options = [("", "Use a Dataset Repository"), *((path, str(path)) for path, _ in inventory.datasets)]
-    root = select_path("Training Dataset", options)
+    root = select_path(label, options)
     if not root:
         return {"dataset": ask("Dataset Repository Name"), "dataset_root": ""}
 
@@ -1111,51 +1111,84 @@ def choose_evaluation_environment(environments, preferred, model, tiny):
 
 def inference_profile_menu(inventory, root, conda, env_map, native_env, environments, history, display):
     from inference_profile_catalog import POLICY_NAMES
+    from inference_profile_defaults import resolve_profile_defaults
     from process_lifecycle import owned_process
 
+    # Keep the same resolution when Back replays the questions for this checkpoint.
+    resolved = {}
+
     def settings():
-        model = choose("프로파일 대상 정책", [(name, name) for name in sorted(POLICY_NAMES)], default=None)
+        automatic = choose("Profiling Setup", [(True, "Use Automatic Defaults"), (False, "Use Custom Settings")])
+        model = choose("Policy to Profile", [(name, name) for name in sorted(POLICY_NAMES)], default=None)
         checkpoint = choose_model(inventory, model)
         preferred = native_env if model == "tinyvla" else env_map.get(model, native_env)
-        env = select_path("기존 정책 Conda 환경", [(name, name) for name in
-                          sorted(environments.names, key=lambda n: (n != preferred, n))],
-                          default=preferred, convert=lambda name: name)
-        dataset = native_dataset(inventory)
-        metadata = Path(dataset["dataset_root"]) / "selection.json"
-        selected = read_json(metadata) if dataset["dataset_root"] and metadata.is_file() else {}
-        saved = (selected or {}).get("train_episodes", [])
-        default_episode = str(saved[0]) if len(saved) == 1 else None
-        episode = ask("데이터셋 에피소드 번호 (생략하면 전체 데이터 기준)", default_episode, optional=True)
-        if episode and (not episode.isdecimal()):
-            raise ValueError("에피소드 번호는 0 이상의 정수여야 합니다.")
-        frame = number("관측 프레임 번호 (0부터 시작)", 0, minimum=0)
-        device = ask("정책 장치 (생략하면 체크포인트 설정)", optional=True)
-        rename = ask("관측 키 매핑 (선택 사항, 예: {\"observation.image\":\"observation.images.camera1\"})",
-                     optional=True)
-        warmups = number("워밍업 횟수", 3, minimum=0)
-        repeats = number("측정 횟수", 10)
+        if automatic:
+            key = (model, checkpoint)
+            if key not in resolved:
+                resolved[key] = resolve_profile_defaults(model, checkpoint, root, environments, preferred)
+            env, dataset, reason = resolved[key]
+            if reason:
+                print(f"\nAutomatic Inputs Unavailable: {reason}")
+                if not choose("How Would You Like to Proceed?", [(False, "Return to Main Menu"),
+                                                                (True, "Use Custom Settings")]):
+                    return None
+                automatic = False
+
+        if automatic:
+            episode, frame = dataset["episode"], dataset["frame"]
+            device = rename = ""
+            warmups, repeats = 3, 10
+        else:
+            env = select_path("Policy Runtime Environment (Conda)", [(name, name) for name in
+                              sorted(environments.names, key=lambda n: (n != preferred, n))],
+                              default=preferred, convert=lambda name: name)
+            dataset = native_dataset(inventory, label="Observation Dataset")
+            metadata = Path(dataset["dataset_root"]) / "selection.json"
+            selected = read_json(metadata) if dataset["dataset_root"] and metadata.is_file() else {}
+            saved = (selected or {}).get("train_episodes", [])
+            default_episode = str(saved[0]) if len(saved) == 1 else None
+            episode = ask("Dataset Episode (optional)", default_episode, optional=True)
+            if episode and not episode.isdecimal():
+                raise ValueError("Enter a nonnegative integer for the episode number.")
+            frame = number("Observation Frame Index (starts at 0)", 0, minimum=0)
+            device = ask("Inference Device (press Enter to use the checkpoint setting)", optional=True)
+            rename = ask("Observation Key Mapping (optional, e.g. {\"observation.image\":\"observation.images.camera1\"})",
+                         optional=True)
+            warmups = number("Warmup Runs", 3, minimum=0)
+            repeats = number("Timed Runs", 10)
         worker = ["python", "-B", str(Path(__file__).with_name("inference_profile.py")),
                   "--policy", model, "--checkpoint", checkpoint, "--dataset", dataset["dataset"],
                   "--frame", str(frame), "--warmups", str(warmups), "--repeats", str(repeats)]
         if dataset["dataset_root"]:
             worker.extend(["--dataset-root", dataset["dataset_root"]])
-        if episode:
-            worker.extend(["--episode", episode])
+        if episode not in (None, ""):
+            worker.extend(["--episode", str(episode)])
         if device:
             worker.extend(["--device", device])
         if rename:
             worker.extend(["--rename-map", rename])
-        if model == "tinyvla":
-            tiny_python = ask("TinyVLA 추론 환경의 Python 경로 (자동 검색은 Enter)", optional=True)
+        if model == "tinyvla" and not automatic:
+            tiny_python = ask("TinyVLA Worker Python Path (press Enter for automatic detection)", optional=True)
             if tiny_python:
                 worker.extend(["--tiny-python", tiny_python])
-        return conda_command(conda, env, worker)
+        print(f"\nPolicy: {model}\nCheckpoint: {checkpoint}\nPolicy Runtime Environment (Conda): {env}")
+        print(f"Observation Dataset: {dataset['dataset_root'] or dataset['dataset']}")
+        print(f"Episode: {episode if episode not in (None, '') else 'Full Dataset'}  |  Frame: {frame}")
+        if automatic:
+            print(f"Automatic Selection: {dataset['basis']}")
+        return conda_command(conda, env, worker), automatic
 
-    command = history.run(settings)
-    print("체크포인트와 관측을 준비하는 중입니다.", flush=True)
+    request = history.run(settings)
+    if request is None:
+        return
+    command, automatic = request
+    options = {}
+    if automatic:
+        options["env"] = dict(os.environ, HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    print("Preparing the checkpoint and recorded observation...", flush=True)
     result, tail = None, []
     with owned_process(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       text=True, encoding="utf-8", errors="replace") as child:
+                       text=True, encoding="utf-8", errors="replace", **options) as child:
         for line in child.stdout:
             if line.startswith("PROFILE_RESULT "):
                 result = json.loads(line.removeprefix("PROFILE_RESULT "))
@@ -1164,11 +1197,12 @@ def inference_profile_menu(inventory, root, conda, env_map, native_env, environm
                 print(line.rstrip(), flush=True)
         code = child.wait()
     if code or result is None:
-        display.notice("Model Profiling 실패\n" + "\n".join(tail))
+        hint = ("\nAutomatic profiling runs offline. Check the local model and dataset files "
+                "or choose Use Custom Settings.") if automatic else ""
+        display.notice("Model Profiling Failed\n" + "\n".join(tail) + hint)
         return
     from inference_profile import format_report
     display.notice(format_report(result))
-
 
 
 def show_inventory(display, inventory, environments):

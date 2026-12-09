@@ -146,4 +146,9 @@ See the [27-policy audit matrix](tests/reports/model-audit-2026-11-23.md) for ve
 
 ## Model Profiling
 
-Choose **Model Profiling** with an installed Conda environment. Profile a checkpoint and recorded observation without starting training or a simulator. See [usage](README.ko.md#model-profiling) and [policy coverage](INFERENCE_PROFILE.md).
+Choose **Model Profiling** and select a mode under **Profiling Setup**. Both modes run inference on a recorded observation without starting training or a simulator.
+
+- **Use Automatic Defaults** (Enter) asks only for a policy and a local checkpoint or cached snapshot. The manager checks the checkpoint inputs against the local LIBERO example and selects an installed Conda environment that supports the policy. It shows the selected inputs and runs offline on frame 0 of the example episode with the checkpoint device, batch size 1, seed 0, 3 warmups and 10 timed runs.
+- **Use Custom Settings** lets you choose the runtime environment, observation dataset, episode, frame, device, observation mapping and run counts. TinyVLA also supports a separate worker interpreter.
+
+If automatic selection fails, the manager explains why. Press Enter to return to the main menu or choose **Use Custom Settings** to keep your policy and checkpoint. See [usage](README.ko.md#model-profiling) and [policy coverage](INFERENCE_PROFILE.md).

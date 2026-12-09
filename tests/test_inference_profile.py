@@ -222,7 +222,158 @@ class ProfileBoundaryTests(unittest.TestCase):
         self.assertIn("data_ptr", trace["reason"])
         self.assertIsNone(trace["total"]["used"])
 
+class ProfileDefaultsTests(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import inference_profile_defaults as defaults
+
+        self.defaults = defaults
+        self.checkpoint = ROOT / "local/checkpoint"
+        self.data = ROOT / "datasets/example/libero"
+        self.inputs = {"observation.state": {"type": "STATE", "shape": [8]},
+                       "observation.images.image": {"type": "VISUAL", "shape": [3, 256, 256]}}
+        self.recorded = {"observation.state": {"dtype": "float32", "shape": [8]},
+                         "observation.images.image": {"dtype": "video", "shape": [256, 256, 3]}}
+        self.files = {self.checkpoint / "config.json": {"type": "smolvla", "input_features": self.inputs},
+                      self.data / "selection.json": defaults.metadata(ROOT / "datasets/example/selection.json"),
+                      self.data / "meta/info.json": {"features": self.recorded}}
+        original = defaults.metadata
+
+        def read_metadata(path):
+            if path in (ROOT / "datasets/example/assets.json", ROOT / "datasets/example/selection.json"):
+                return original(path)
+            return self.files.get(path, {})
+
+        self.enterContext(patch.object(defaults, "metadata", side_effect=read_metadata))
+        self.require = self.enterContext(patch.object(defaults, "require", side_effect=lambda path: path))
+        self.supported = {"robot"}
+        self.envs = SimpleNamespace(names={"robot", "other"}, catalog=lambda name: {
+            "policies": {"smolvla": name in self.supported}})
+
+    def resolve(self):
+        return self.defaults.resolve_profile_defaults("smolvla", str(self.checkpoint), ROOT,
+                                                      self.envs, "robot")
+
+    def assert_unavailable(self):
+        env, data, reason = self.resolve()
+        self.assertIsNone(env)
+        self.assertIsNone(data)
+        self.assertTrue(reason)
+
+    def test_matching_schema_and_pinned_example_choose_supported_environment(self):
+        for supported, expected in [({"robot", "other"}, "robot"), ({"other"}, "other")]:
+            with self.subTest(supported=supported):
+                self.supported = supported
+                env, data, reason = self.resolve()
+                self.assertIsNone(reason)
+                self.assertEqual(env, expected)
+                self.assertEqual((data["dataset"], Path(data["dataset_root"]), data["episode"], data["frame"]),
+                                 ("lerobot/libero", self.data, 886, 0))
+
+    def test_no_installed_environment_supports_policy(self):
+        self.supported.clear()
+        self.assert_unavailable()
+
+    def test_ambiguous_environment_or_wrong_policy_cannot_start_automatically(self):
+        self.envs.names.add("third")
+        self.supported = {"other", "third"}
+        self.assert_unavailable()
+        self.supported = {"robot"}
+        self.files[self.checkpoint / "config.json"]["type"] = "act"
+        self.assert_unavailable()
+
+
+    def test_missing_or_incompatible_observations_are_not_selected(self):
+        for key, shape in [("observation.state", [9]), ("observation.images.image", [256, 256, 1]),
+                           ("observation.images.image", None)]:
+            with self.subTest(key=key, shape=shape):
+                if shape is None:
+                    self.recorded.pop(key)
+                else:
+                    self.recorded[key]["shape"] = shape
+                self.assert_unavailable()
+                if key == "observation.state":
+                    self.recorded[key]["shape"] = [8]
+
+    def test_unverified_selection_or_missing_asset_is_not_used(self):
+        selection = self.files[self.data / "selection.json"]
+        self.files[self.data / "selection.json"] = dict(selection, dataset_revision="unverified")
+        self.assert_unavailable()
+        self.files[self.data / "selection.json"] = selection
+        self.require.side_effect = FileNotFoundError("Recorded frame missing")
+        self.assert_unavailable()
+
+
 class ProfileMenuAndWorkerTests(unittest.TestCase):
+    def _automatic_menu(self, resolution, *after_checkpoint):
+        from contextlib import nullcontext, redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from inference_profile_catalog import POLICY_NAMES
+        from inventory import Inventory
+        import manage
+
+        envs = SimpleNamespace(names={"robot", "fallback"}, catalog=lambda _: {})
+        row = sorted(POLICY_NAMES).index("smolvla") + 1
+        answers = ("5", "", str(row), "local/checkpoint", *after_checkpoint, "6")
+        child = SimpleNamespace(stdout=StringIO("No inference in menu tests\n"), wait=lambda: 1)
+        menu = StringIO()
+        with patch("sys.stdin", StringIO("\n".join(answers) + "\n")), redirect_stdout(menu), \
+                patch("inference_profile_defaults.resolve_profile_defaults", return_value=resolution) as resolve, \
+                patch("process_lifecycle.owned_process", return_value=nullcontext(child)) as launch:
+            self.assertIsNone(manage.wizard({}, Inventory(), ROOT, conda="conda", native_env="robot",
+                                            environment_session=envs))
+        resolve.assert_called_once_with("smolvla", "local/checkpoint", ROOT, envs, "robot")
+        output = menu.getvalue()
+        self.assertLess(output.index("Profiling Setup"), output.index("Policy to Profile"))
+        self.assertIn("1. Use Automatic Defaults [Default]", output)
+        self.assertIn("2. Use Custom Settings", output)
+        self.assertNotIn("Training Dataset:", output)
+        self.assertNotRegex(output, r"[\uac00-\ud7a3]")
+        return launch, output
+
+    def test_automatic_profile_uses_recorded_frame_and_offline_worker_after_checkpoint(self):
+        from inference_profile import parser
+
+        root = ROOT / "datasets/example/libero"
+        data = {"dataset": "lerobot/libero", "dataset_root": str(root), "episode": 886,
+                "frame": 0, "basis": "Local example"}
+        launch, output = self._automatic_menu(("fallback", data, None))
+        launch.assert_called_once()
+        command = launch.call_args.args[0]
+        self.assertEqual(command[:5], ["conda", "run", "--no-capture-output", "-n", "fallback"])
+        worker = command.index(str(ROOT / "executor/inference_profile.py"))
+        args = parser().parse_args(command[worker + 1:])
+        self.assertEqual((args.policy, args.checkpoint, args.dataset, args.dataset_root, args.episode,
+                          args.frame, args.warmups, args.repeats, args.device),
+                         ("smolvla", "local/checkpoint", "lerobot/libero", root, 886, 0, 3, 10, None))
+        for variable in ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE", "TRANSFORMERS_OFFLINE"):
+            self.assertEqual(launch.call_args.kwargs["env"][variable], "1")
+        for label in ("Use a Dataset Repository", "Enter a Path Manually", "Warmup Runs [Default:"):
+            self.assertNotIn(label, output)
+
+    def test_incompatible_automatic_profile_returns_without_launching_by_default(self):
+        reason = "The recorded cameras do not match the checkpoint."
+        launch, output = self._automatic_menu((None, None, reason), "")
+        self.assertIn(reason, output)
+        launch.assert_not_called()
+
+    def test_explicit_fallback_reuses_selected_checkpoint_for_custom_settings(self):
+        from inference_profile import parser
+
+        launch, output = self._automatic_menu((None, None, "Unknown schema"), "2", "1", "1",
+                                               "other/data", "17", "5", "cpu", "", "2", "9")
+        launch.assert_called_once()
+        command = launch.call_args.args[0]
+        worker = command.index(str(ROOT / "executor/inference_profile.py"))
+        args = parser().parse_args(command[worker + 1:])
+        self.assertEqual((args.checkpoint, args.dataset, args.episode, args.frame, args.repeats),
+                         ("local/checkpoint", "other/data", 17, 5, 9))
+        self.assertIn("Observation Dataset", output)
+
+
     def test_interactive_profile_runs_in_chosen_env_with_genuine_dataset_selection(self):
         from contextlib import nullcontext, redirect_stdout
         from io import StringIO
@@ -242,7 +393,7 @@ class ProfileMenuAndWorkerTests(unittest.TestCase):
                   "parameters": {"modules": {"vision": {"resident": 8, "used": 4}},
                                  "total": {"resident": 8, "used": 4}}}
         envs = SimpleNamespace(names={"robot"}, catalog=lambda _: {})
-        answers = ("5", str(row), "local/checkpoint", "1", "1", "local/data", "886", "7",
+        answers = ("5", "2", str(row), "local/checkpoint", "1", "1", "local/data", "886", "7",
                    "cpu", "", "1", "4", "6")
         for code, line in [(0, "PROFILE_RESULT " + json.dumps(report)), (1, "Native error: camera missing")]:
             with self.subTest(code=code):
@@ -261,10 +412,10 @@ class ProfileMenuAndWorkerTests(unittest.TestCase):
                                  ("smolvla", "local/checkpoint", "local/data", 886, 7, 1, 4, "cpu"))
                 self.assertEqual(launch.call_args.kwargs["cwd"], ROOT)
                 if code:
-                    self.assertIn("Model Profiling 실패\nNative error: camera missing", menu.getvalue())
+                    self.assertIn("Model Profiling Failed\nNative error: camera missing", menu.getvalue())
                 else:
-                    self.assertIn("평균 2.500", menu.getvalue())
-                    self.assertIn("전체 | 8 | 4", menu.getvalue())
+                    self.assertIn("Mean 2.500", menu.getvalue())
+                    self.assertIn("Total | 8 | 4", menu.getvalue())
 
     def test_profile_worker_compiles_actual_tinyvla_loader_in_memory(self):
         import ast

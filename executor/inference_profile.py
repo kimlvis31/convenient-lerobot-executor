@@ -250,26 +250,26 @@ def format_report(result):
     t = result["timing"]
     p = result["parameters"]
     def fmt(n):
-        return f"{n:,}" if isinstance(n, int) else "미측정"
+        return f"{n:,}" if isinstance(n, int) else "Not measured"
     rows = ["Model Profiling", f"{result['policy']} · {result['checkpoint']}",
-            f"관측 {result['dataset']} · 에피소드 {result.get('dataset_episode')} · 프레임 {result['dataset_frame']}",
-            f"측정 단위 {result['unit']} · 배치 {result['batch_size']} · 장치 {result['device']}",
-            f"평균 {t['mean_ms']:.3f} ms · 중앙값 {t['median_ms']:.3f} ms · 95백분위 {t['p95_ms']:.3f} ms",
-            f"반복 {t['repeats']}회 · 워밍업 {t['warmups']}회",
-            "고유 파라미터 (모듈 | 보유 | 추론 참여)"]
+            f"Dataset {result['dataset']} · Episode {result.get('dataset_episode')} · Frame {result['dataset_frame']}",
+            f"Prediction unit {result['unit']} · Batch size {result['batch_size']} · Device {result['device']}",
+            f"Mean {t['mean_ms']:.3f} ms · Median {t['median_ms']:.3f} ms · 95th percentile {t['p95_ms']:.3f} ms",
+            f"Timed runs {t['repeats']} · Warmup runs {t['warmups']}",
+            "Unique Parameters (Module | Resident | Used in Inference)"]
     for name, counts in p["modules"].items():
         rows.append(f"  {name} | {fmt(counts['resident'])} | {fmt(counts['used'])}")
-    rows.append(f"  전체 | {fmt(p['total']['resident'])} | {fmt(p['total']['used'])}")
-    rows.append("한 번의 추론에서 연산에 참여한 가중치 텐서의 전체 원소 수입니다. 공유·반복 사용은 한 번만 셉니다.")
+    rows.append(f"  Total | {fmt(p['total']['resident'])} | {fmt(p['total']['used'])}")
+    rows.append("The count includes all elements of each weight tensor used in one prediction. Shared or reused weights are counted once.")
     rows.extend(result.get("input_notices", ()))
     if result.get("layers"):
-        rows.append(f"텍스트 층 {result['layers']['text']}개 · 행동 예측 층 {result['layers']['action_expert']}개")
+        rows.append(f"Text layers {result['layers']['text']} · Action expert layers {result['layers']['action_expert']}")
     if p.get("reason"):
         rows.append(p["reason"])
     if result.get("timing_scope"):
         rows.append(result["timing_scope"])
-        rows.append(f"프록시 장치 {result.get('proxy_device')} · 작업자 PyTorch {result.get('torch_version')}")
-        rows.append("작업자 난수 상태는 추론마다 진행됩니다.")
+        rows.append(f"Proxy device {result.get('proxy_device')} · Worker PyTorch {result.get('torch_version')}")
+        rows.append("The worker advances its random number generator state on each prediction.")
     return "\n".join(rows)
 
 
