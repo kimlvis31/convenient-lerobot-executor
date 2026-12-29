@@ -85,12 +85,14 @@ class LiberoPlusRuntimeTests(unittest.TestCase):
             "lerobot.policies.factory": SimpleNamespace(get_policy_class=MagicMock()),
             "lerobot.utils.import_utils": SimpleNamespace(register_third_party_plugins=lambda: None),
         }
+        # Load packaging's lazy version types before patch.dict restores sys.modules.
+        requirement = Requirement("transformers>=5")
         for detail in ("Missing or outdated: natten>=0.21.6", "natten runtime import failed: undefined symbol"):
             with self.subTest(detail=detail), patch.dict(sys.modules, modules), \
                  patch("benchmarks.metadata.distribution"), patch("benchmarks.data_runtime_issue", return_value=None), \
                  patch("benchmarks.installed_versions", return_value={"transformers": "5.5.4"}), \
                  patch("benchmarks.optional_requirements", return_value=[]), \
-                 patch("benchmarks.policy_requirements", return_value=[Requirement("transformers>=5")]), \
+                 patch("benchmarks.policy_requirements", return_value=[requirement]), \
                  patch("benchmarks.extension_problems", return_value={"natten": detail}), \
                  patch("benchmarks.extension_runtime_issue", return_value=None), \
                  patch("benchmarks.util.find_spec", return_value=None):
