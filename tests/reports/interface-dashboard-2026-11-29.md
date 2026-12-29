@@ -12,7 +12,7 @@ imports. Names are cached in the current menu session. Detailed compatibility
 checks remain after selection and during launch preparation; listing a name does
 not mark a runtime ready. Manual names and external adapters remain supported.
 
-One paired measurement on kbeeshome covered the same five environments and
+One paired measurement on the test server covered the same five environments and
 returned exactly the same 26 native policy names:
 
 | New-job model-list path | Seconds |

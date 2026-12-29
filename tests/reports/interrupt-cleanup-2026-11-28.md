@@ -27,7 +27,7 @@ final job-status write. Ownership never relies on process names.
 - Other POSIX platforms retain process-group handling; Linux orphan adoption
   and Windows Job Objects are the verified ownership implementations.
 
-## Actual cached-model checks on kbeeshome
+## Cached-model checks on the test server
 
 SmolVLA used the existing `HuggingFaceVLA/smolvla_libero` snapshot
 `6721902bc4d61e50a3bfdb11dfb4cb626f05d102`, LeRobot revision

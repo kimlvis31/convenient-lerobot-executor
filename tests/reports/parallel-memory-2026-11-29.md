@@ -36,8 +36,8 @@ after reset failures. No global NumPy or Torch functions are patched.
 
 ## Comparable real-model memory samples
 
-Hardware: kbeeshome, RTX 5070 Ti (16,303 MiB reported graphics memory),
-65,718,960 KiB system RAM, Linux, existing `lerobot` environment. The temporary
+The Linux test server had an RTX 5070 Ti (16,303 MiB reported graphics memory)
+and 65,718,960 KiB of system RAM. We used the existing `lerobot` environment. The temporary
 filesystem was on ext4. LeRobot revision:
 `145cc7ea53e5864bd5efec4e9bb70ee799e47bd8` (installed version 0.6.2).
 SmolVLA used the user's existing 1,000-step checkpoint from
